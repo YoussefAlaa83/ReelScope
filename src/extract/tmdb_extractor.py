@@ -1,176 +1,295 @@
-import os
+"""Incremental TMDb discovery and concurrent detail enrichment."""
+
+from __future__ import annotations
+
+import argparse
 import json
-import glob
 import logging
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime, timezone
+from pathlib import Path
+
 import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
-from datetime import datetime
+
+from src.utils.azure_storage import upload_file_to_adls
 from src.utils.config import RAW_DATA_DIR, REQUEST_TIMEOUT, TMDB_API_KEY, TMDB_MAX_MOVIES
-from src.utils.azure_storage import list_blobs, download_blob_to_local, upload_file_to_adls
+from src.utils.extraction_state import (
+    add_run_arguments,
+    checkpointed_ids,
+    partition_dir,
+    print_dry_run,
+    resolve_source_files,
+    update_checkpoint,
+    upload_partitioned,
+    validate_run_date,
+    write_run_metrics,
+)
 
 LOGGER = logging.getLogger(__name__)
-CHECKPOINT_INTERVAL = 25
+CHECKPOINT_INTERVAL = 250
+MAX_WORKERS = 5
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
 
-def _latest_checkpoint(prefix, pattern):
-    """Prefer a local checkpoint; otherwise restore the latest Bronze copy."""
-    local = sorted(glob.glob(os.path.join(str(RAW_DATA_DIR), pattern)), key=os.path.getmtime)
-    if local:
-        return local[-1]
-    blobs = sorted(blob.name for blob in list_blobs(prefix) if blob.name.endswith(".json"))
-    if blobs:
-        local_path = os.path.join(str(RAW_DATA_DIR), os.path.basename(blobs[-1]))
-        if download_blob_to_local(blobs[-1], local_path):
-            return local_path
-    return None
+class _RateLimiter:
+    """Thread-safe request-start limiter shared by discovery and detail calls."""
+
+    def __init__(self, interval: float = 0.25) -> None:
+        self.interval = max(0.0, interval)
+        self._lock = threading.Lock()
+        self._next_request = 0.0
+
+    def wait(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            delay = self._next_request - now
+            if delay > 0:
+                time.sleep(delay)
+            self._next_request = time.monotonic() + self.interval
 
 
-def _create_session():
-    """Create a retrying HTTP session for transient TMDb failures."""
-    retry = Retry(
-        total=3,
-        backoff_factor=1,
-        status_forcelist=[429, 500, 502, 503, 504],
-        allowed_methods=["GET"],
-    )
-    session = requests.Session()
-    adapter = HTTPAdapter(max_retries=retry)
-    session.mount("https://", adapter)
-    session.mount("http://", adapter)
+_thread_local = threading.local()
+
+
+def _session() -> requests.Session:
+    session = getattr(_thread_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        session.headers.update({"accept": "application/json"})
+        _thread_local.session = session
     return session
 
 
-def process_tmdb_movies_pipeline():
-    today_str = datetime.now().strftime("%m/%d/%Y")
-    file_name_identifier = f"TMDB Extract - {today_str}"
-
-    output_dir = RAW_DATA_DIR
-    os.makedirs(output_dir, exist_ok=True)
-
-    date_str_for_url = datetime.now().strftime("%m_%d_%Y")
-    max_movies = TMDB_MAX_MOVIES
-
-    movie_ids = []
-    base_url = "https://api.themoviedb.org/3/discover/movie"
-    ids_file_path = _latest_checkpoint("raw/tmdb/tmdb_movie_ids_", "tmdb_movie_ids_*.json") or os.path.join(output_dir, f"tmdb_movie_ids_{date_str_for_url}.json")
-    detailed_file_path = _latest_checkpoint("raw/tmdb/tmdb_detailed_movies_", "tmdb_detailed_movies_*.json") or os.path.join(output_dir, f"tmdb_detailed_movies_{date_str_for_url}.json")
-
-    # Resume the current run's checkpoints and avoid requesting saved details again.
-    seen_ids = set()
-    if os.path.exists(ids_file_path):
+def _get_json(url: str, params: dict, rate_limiter: _RateLimiter) -> dict:
+    last_error: Exception | None = None
+    for attempt in range(4):
+        rate_limiter.wait()
         try:
-            with open(ids_file_path, "r", encoding="utf-8") as file:
-                saved_ids = json.load(file).get("items", [])
-            for item in saved_ids:
-                movie_id = item.get("id") if isinstance(item, dict) else None
-                if movie_id:
-                    seen_ids.add(movie_id)
-                    movie_ids.append({"id": movie_id})
-        except (OSError, ValueError, AttributeError):
-            LOGGER.warning("Could not read TMDb ID checkpoint; starting a fresh ID queue")
+            response = _session().get(url, params=params, timeout=REQUEST_TIMEOUT)
+            if response.status_code in RETRYABLE_STATUS:
+                if attempt == 3:
+                    response.raise_for_status()
+                retry_after = response.headers.get("Retry-After")
+                delay = float(retry_after) if retry_after and retry_after.isdigit() else min(2**attempt, 8)
+                time.sleep(delay)
+                continue
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict):
+                raise ValueError("TMDb returned a non-object JSON response")
+            return payload
+        except (requests.RequestException, ValueError) as exc:
+            last_error = exc
+            if attempt == 3:
+                break
+            time.sleep(min(2**attempt, 8))
+    assert last_error is not None
+    raise last_error
 
-    saved_detail_ids = set()
-    detailed_movies = []
-    if os.path.exists(detailed_file_path):
-        try:
-            with open(detailed_file_path, "r", encoding="utf-8") as file:
-                saved_details = json.load(file).get("movies", [])
-            detailed_movies = [movie for movie in saved_details if isinstance(movie, dict)]
-            saved_detail_ids = {movie.get("id") for movie in detailed_movies if movie.get("id")}
-        except (OSError, ValueError, AttributeError):
-            LOGGER.warning("Could not read TMDb details checkpoint; continuing with ID checkpoint")
 
-    strategies = [("vote_count.desc", 0.40), ("revenue.desc", 0.30), ("popularity.desc", 0.30)]
-    quotas = [int(max_movies * share) for _, share in strategies]
-    quotas[-1] += max_movies - sum(quotas)
-    session = _create_session()
+def _atomic_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=4)
+        handle.flush()
+        os.fsync(handle.fileno())
+    temporary.replace(path)
+
+
+def _load_payload(path: Path, key: str) -> list[dict]:
+    if not path.exists():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        rows = payload.get(key, [])
+        return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+    except (OSError, json.JSONDecodeError, AttributeError):
+        LOGGER.exception("Could not read TMDb resume file %s", path)
+        return []
+
+
+def _save_batch(
+    run_date: str,
+    id_path: Path,
+    detail_path: Path,
+    ids: list[dict],
+    movie_by_id: dict[str, dict],
+    newly_completed: list[str],
+) -> None:
+    if ids:
+        _atomic_json(id_path, {"file_name": f"TMDB Extract - {run_date}", "total_ids": len(ids), "items": ids})
+        upload_partitioned(upload_file_to_adls, id_path, run_date, "tmdb")
+    if newly_completed and movie_by_id:
+        _atomic_json(detail_path, {
+            "file_name": f"TMDB Extract - {run_date}",
+            "total_fetched": len(movie_by_id),
+            "movies": list(movie_by_id.values()),
+        })
+        upload_partitioned(upload_file_to_adls, detail_path, run_date, "tmdb")
+        # Output is persisted locally and uploaded before its IDs become complete.
+        update_checkpoint("tmdb", newly_completed)
+
+
+def _read_local_candidates() -> set[str]:
+    ids: set[str] = set()
+    for path in RAW_DATA_DIR.rglob("tmdb_movie_ids_*.json"):
+        ids.update(str(row.get("id")) for row in _load_payload(path, "items") if row.get("id"))
+    for path in RAW_DATA_DIR.rglob("tmdb_detailed_movies_*.json"):
+        ids.update(str(row.get("id")) for row in _load_payload(path, "movies") if row.get("id"))
+    return ids
+
+
+def process_tmdb_movies_pipeline(run_date: str | None = None, dry_run: bool = False) -> dict:
+    run_date = validate_run_date(run_date or date.today().isoformat())
+    started = datetime.now(timezone.utc)
+    state_ids = checkpointed_ids("tmdb")
+    if dry_run:
+        candidates = _read_local_candidates()
+        skipped = len(candidates & state_ids)
+        print_dry_run("TMDb", len(candidates), skipped)
+        return {"source": "tmdb", "candidate_count": len(candidates), "skipped_count": skipped}
+    if not TMDB_API_KEY:
+        raise ValueError("TMDB_API_KEY is required")
+
+    # Restore Azure Bronze partitions before scanning, but never overwrite local data.
+    resolve_source_files("tmdb", "tmdb_movie_ids_*.json")
+    resolve_source_files("tmdb", "tmdb_detailed_movies_*.json")
+    outdir = partition_dir(run_date)
+    stamp = run_date.replace("-", "_")
+    id_path = outdir / f"tmdb_movie_ids_{stamp}.json"
+    detail_path = outdir / f"tmdb_detailed_movies_{stamp}.json"
+
+    # Restore this run's checkpoint blobs from Azure if the local partition is absent.
+    for path in resolve_source_files("tmdb", f"tmdb_movie_ids_{stamp}.json"):
+        if path != id_path and not id_path.exists():
+            id_path.parent.mkdir(parents=True, exist_ok=True)
+            id_path.write_bytes(path.read_bytes())
+    for path in resolve_source_files("tmdb", f"tmdb_detailed_movies_{stamp}.json"):
+        if path != detail_path and not detail_path.exists():
+            detail_path.parent.mkdir(parents=True, exist_ok=True)
+            detail_path.write_bytes(path.read_bytes())
+
+    # De-duplicate saved queue and detail output before scheduling any requests.
+    id_by_key: dict[str, dict] = {}
+    for row in _load_payload(id_path, "items"):
+        if row.get("id") is not None:
+            id_by_key[str(row["id"])] = {"id": row["id"]}
+    movie_by_id: dict[str, dict] = {}
+    raw_detail_rows = _load_payload(detail_path, "movies")
+    for movie in raw_detail_rows:
+        if movie.get("id") is not None:
+            movie_by_id[str(movie["id"])] = movie
+    already_output = set(movie_by_id)
+    state_ids |= already_output
+    if already_output:
+        update_checkpoint("tmdb", already_output)
+
+    rate_limiter = _RateLimiter(float(os.getenv("TMDB_MIN_REQUEST_INTERVAL_SECONDS", "0.25")))
+    strategies = [("popularity.desc", 0.30), ("vote_count.desc", 0.40), ("revenue.desc", 0.30)]
+    quotas = [int(TMDB_MAX_MOVIES * share) for _, share in strategies]
+    quotas[-1] += TMDB_MAX_MOVIES - sum(quotas)
+    seen = set(state_ids) | set(id_by_key)
+    discover_errors = 0
 
     for (sort_by, _), quota in zip(strategies, quotas):
-        strategy_count = 0
-        page = 1
-        while strategy_count < quota and len(movie_ids) < max_movies and page <= 500:
-            params = {
-                "api_key": TMDB_API_KEY,
-                "language": "en-US",
-                "sort_by": sort_by,
-                "vote_count.gte": 200,
-                "page": page,
-            }
+        added, page = 0, 1
+        while added < quota and len(id_by_key) < TMDB_MAX_MOVIES and page <= 500:
             try:
-                res = session.get(base_url, params=params, timeout=REQUEST_TIMEOUT)
-                res.raise_for_status()
-                results = res.json().get("results", [])
-            except (requests.RequestException, ValueError) as exc:
-                LOGGER.warning("TMDb discover request failed for %s page %s: %s", sort_by, page, exc)
+                payload = _get_json(
+                    "https://api.themoviedb.org/3/discover/movie",
+                    {"api_key": TMDB_API_KEY, "language": "en-US", "sort_by": sort_by,
+                     "vote_count.gte": 200, "page": page},
+                    rate_limiter,
+                )
+            except (requests.RequestException, ValueError):
+                discover_errors += 1
+                LOGGER.exception("TMDb discovery failed for sort=%s page=%s", sort_by, page)
                 break
+            results = payload.get("results", [])
             if not results:
                 break
-            for item in results:
-                movie_id = item.get("id")
-                if movie_id and movie_id not in seen_ids:
-                    seen_ids.add(movie_id)
-                    movie_ids.append({"id": movie_id})
-                    strategy_count += 1
-                    if strategy_count >= quota or len(movie_ids) >= max_movies:
+            for row in results:
+                movie_id = row.get("id") if isinstance(row, dict) else None
+                key = str(movie_id) if movie_id is not None else ""
+                if key and key not in seen:
+                    seen.add(key)
+                    id_by_key[key] = {"id": movie_id}
+                    added += 1
+                    if added >= quota or len(id_by_key) >= TMDB_MAX_MOVIES:
                         break
+            _atomic_json(id_path, {"file_name": f"TMDB Extract - {run_date}", "total_ids": len(id_by_key), "items": list(id_by_key.values())})
             page += 1
 
-    with open(ids_file_path, "w", encoding="utf-8") as f:
-        json.dump({
-            "file_name": file_name_identifier,
-            "total_ids": len(movie_ids),
-            "items": movie_ids
-        }, f, ensure_ascii=False, indent=4)
-    upload_file_to_adls(ids_file_path, f"raw/tmdb/{os.path.basename(ids_file_path)}")
+    ids = list(id_by_key.values())
+    if ids:
+        _atomic_json(id_path, {"file_name": f"TMDB Extract - {run_date}", "total_ids": len(ids), "items": ids})
+        upload_partitioned(upload_file_to_adls, id_path, run_date, "tmdb")
 
-    headers = {"accept": "application/json"}
-    fetched_since_checkpoint = 0
-    for item in movie_ids:
-        if len(detailed_movies) >= max_movies:
-            break
+    pending = [row["id"] for row in ids if str(row["id"]) not in state_ids and str(row["id"]) not in already_output]
+    fetched = errors = 0
+    completed_batch: list[str] = []
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="tmdb-detail") as pool:
+        futures = {
+            pool.submit(
+                _get_json,
+                f"https://api.themoviedb.org/3/movie/{movie_id}",
+                {"api_key": TMDB_API_KEY, "append_to_response": "credits,keywords,release_dates"},
+                rate_limiter,
+            ): movie_id
+            for movie_id in pending
+        }
+        for future in as_completed(futures):
+            movie_id = futures[future]
+            try:
+                movie = future.result()
+                if movie.get("id") is None:
+                    movie["id"] = movie_id
+                movie_by_id[str(movie_id)] = movie
+                completed_batch.append(str(movie_id))
+                fetched += 1
+            except (requests.RequestException, ValueError):
+                errors += 1
+                LOGGER.exception("TMDb detail request failed for movie_id=%s", movie_id)
+            if len(completed_batch) >= CHECKPOINT_INTERVAL:
+                _save_batch(run_date, id_path, detail_path, ids, movie_by_id, completed_batch)
+                state_ids.update(completed_batch)
+                completed_batch = []
 
-        movie_id = item.get("id")
-        if not movie_id or movie_id in saved_detail_ids:
-            continue
+    if completed_batch:
+        _save_batch(run_date, id_path, detail_path, ids, movie_by_id, completed_batch)
+        state_ids.update(completed_batch)
+    elif len(raw_detail_rows) != len(movie_by_id) and movie_by_id:
+        # Normalize a legacy/current-day file with duplicate IDs even if no new API calls succeed.
+        _atomic_json(detail_path, {
+            "file_name": f"TMDB Extract - {run_date}",
+            "total_fetched": len(movie_by_id),
+            "movies": list(movie_by_id.values()),
+        })
+        upload_partitioned(upload_file_to_adls, detail_path, run_date, "tmdb")
 
-        detail_url = f"https://api.themoviedb.org/3/movie/{movie_id}"
-        params = {"api_key": TMDB_API_KEY, "append_to_response": "credits"}
-
-        try:
-            res = session.get(detail_url, headers=headers, params=params, timeout=REQUEST_TIMEOUT)
-            res.raise_for_status()
-            detailed_movies.append(res.json())
-            saved_detail_ids.add(movie_id)
-            fetched_since_checkpoint += 1
-            if fetched_since_checkpoint >= CHECKPOINT_INTERVAL:
-                checkpoint_data = {
-                    "file_name": file_name_identifier,
-                    "total_fetched": len(detailed_movies),
-                    "movies": detailed_movies
-                }
-                with open(detailed_file_path, "w", encoding="utf-8") as f:
-                    json.dump(checkpoint_data, f, ensure_ascii=False, indent=4)
-                upload_file_to_adls(detailed_file_path, f"raw/tmdb/{os.path.basename(detailed_file_path)}")
-                fetched_since_checkpoint = 0
-        except (requests.RequestException, ValueError) as exc:
-            LOGGER.warning("TMDb detail request failed for movie %s: %s", movie_id, exc)
-
-    detailed_output_data = {
-        "file_name": file_name_identifier,
-        "total_fetched": len(detailed_movies),
-        "movies": detailed_movies
+    completed_at = datetime.now(timezone.utc)
+    metrics = {
+        "started_at_utc": started.isoformat(), "completed_at_utc": completed_at.isoformat(),
+        "duration_seconds": round((completed_at - started).total_seconds(), 3),
+        "discovered_candidates": len(ids), "already_completed": len(already_output),
+        "fetched": fetched, "failed": errors + discover_errors,
     }
+    metrics_path = write_run_metrics(run_date, "tmdb", metrics)
+    upload_partitioned(upload_file_to_adls, metrics_path, run_date, "tmdb")
+    LOGGER.info("TMDb extraction completed: %s", metrics, extra={"event": "tmdb_extraction_completed", "source": "tmdb"})
+    return {"file_name": detail_path.name if detail_path.exists() else None, "total_fetched": len(movie_by_id), "movies": list(movie_by_id.values()), "metrics": metrics}
 
-    with open(detailed_file_path, "w", encoding="utf-8") as f:
-        json.dump(detailed_output_data, f, ensure_ascii=False, indent=4)
-    upload_file_to_adls(detailed_file_path, f"raw/tmdb/{os.path.basename(detailed_file_path)}")
 
-    return detailed_output_data
+def extract_tmdb(run_date: str | None = None, dry_run: bool = False) -> dict:
+    return process_tmdb_movies_pipeline(run_date, dry_run)
 
-def extract_tmdb():
-    """Airflow entry point for the TMDb extraction pipeline."""
-    return process_tmdb_movies_pipeline()
 
 if __name__ == "__main__":
-    extract_tmdb()
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_run_arguments(parser)
+    args = parser.parse_args()
+    extract_tmdb(args.run_date, args.dry_run)

@@ -1,296 +1,342 @@
-"""Extract movie metadata from OMDb, with checkpoints and API key rotation."""
+"""Incremental, quota-aware OMDb enrichment for TMDb movie records."""
 
-import glob
+from __future__ import annotations
+
+import argparse
+import hashlib
 import json
 import logging
 import os
+import threading
 import time
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
+from src.utils.azure_storage import upload_file_to_adls
 from src.utils.config import OMDB_API_KEYS, RAW_DATA_DIR, REQUEST_TIMEOUT
-from src.utils.azure_storage import list_blobs, download_blob_to_local, upload_file_to_adls
-
+from src.utils.extraction_state import (
+    add_run_arguments,
+    checkpointed_ids,
+    partition_dir,
+    print_dry_run,
+    reserve_daily_quota,
+    resolve_source_files,
+    update_checkpoint,
+    upload_partitioned,
+    validate_run_date,
+    write_run_metrics,
+)
 
 LOGGER = logging.getLogger(__name__)
 OMDB_URL = "https://www.omdbapi.com/"
-CHECKPOINT_INTERVAL = 100
+CHECKPOINT_INTERVAL = 250
+DAILY_LIMIT_PER_KEY = 1000
 REQUEST_DELAY_SECONDS = 0.2
 
 
-def _create_session() -> requests.Session:
-    """Create an OMDb session with retries for transient HTTP failures."""
-    retry = Retry(
-        total=3,
-        backoff_factor=2,
-        status_forcelist=[429, 500, 502, 503, 504],
-        allowed_methods=["GET"],
-    )
-    session = requests.Session()
-    adapter = HTTPAdapter(max_retries=retry)
-    session.mount("https://", adapter)
-    session.mount("http://", adapter)
+class _KeyPool:
+    """Thread-safe round-robin key allocator with per-run quota accounting."""
+
+    def __init__(self, keys: list[str]) -> None:
+        self._lock = threading.Lock()
+        self._keys = list(dict.fromkeys(key.strip() for key in keys if key.strip()))
+        self._active = set(range(len(self._keys)))
+        self._requests = [0] * len(self._keys)
+        self._remaining_reserved = [0] * len(self._keys)
+        self._next = 0
+        self._exhausted_reason: dict[int, str] = {}
+
+    @property
+    def worker_count(self) -> int:
+        return min(2, len(self._active))
+
+    def acquire(self) -> tuple[int, str]:
+        with self._lock:
+            for offset in range(len(self._keys)):
+                index = (self._next + offset) % len(self._keys)
+                if index not in self._active:
+                    continue
+                if self._remaining_reserved[index] <= 0:
+                    fingerprint = hashlib.sha256(self._keys[index].encode("utf-8")).hexdigest()
+                    self._remaining_reserved[index] = reserve_daily_quota(
+                        fingerprint, DAILY_LIMIT_PER_KEY, block_size=25
+                    )
+                if self._remaining_reserved[index] <= 0:
+                    self._active.remove(index)
+                    self._exhausted_reason[index] = "daily_request_budget"
+                    continue
+                self._remaining_reserved[index] -= 1
+                self._requests[index] += 1
+                self._next = (index + 1) % len(self._keys)
+                return index, self._keys[index]
+        raise RuntimeError("All configured OMDb API keys are exhausted for this run")
+
+    def exhaust(self, index: int, reason: str) -> None:
+        with self._lock:
+            self._active.discard(index)
+            self._exhausted_reason[index] = reason
+
+    def metrics(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                f"key_{i + 1}_requests": count
+                for i, count in enumerate(self._requests)
+            } | {
+                "keys_exhausted": len(self._exhausted_reason),
+                "keys_active": len(self._active),
+            }
+
+
+class _RequestLimiter:
+    def __init__(self, interval: float = REQUEST_DELAY_SECONDS) -> None:
+        self.interval = max(0.0, interval)
+        self.lock = threading.Lock()
+        self.next_at = 0.0
+
+    def wait(self) -> None:
+        with self.lock:
+            delay = self.next_at - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            self.next_at = time.monotonic() + self.interval
+
+
+_thread_local = threading.local()
+
+
+def _session() -> requests.Session:
+    session = getattr(_thread_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        _thread_local.session = session
     return session
 
 
-def _latest_tmdb_details_file() -> Path:
-    """Find the most recently modified TMDb detailed movies JSON file."""
-    pattern = os.path.join(str(RAW_DATA_DIR), "tmdb_detailed_movies_*.json")
-    files = glob.glob(pattern)
-    if files:
-        return Path(max(files, key=os.path.getmtime))
-    blobs = sorted(blob.name for blob in list_blobs("raw/tmdb/tmdb_detailed_movies_") if blob.name.endswith(".json"))
-    if blobs:
-        local_path = Path(RAW_DATA_DIR) / Path(blobs[-1]).name
-        if download_blob_to_local(blobs[-1], local_path):
-            return local_path
-    raise FileNotFoundError(f"No TMDb detailed movies file found locally or in Azure Bronze ({RAW_DATA_DIR})")
+def _atomic_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=4)
+        handle.flush()
+        os.fsync(handle.fileno())
+    temporary.replace(path)
 
 
-def _load_imdb_ids(path: Path) -> list[str]:
-    """Read unique, valid IMDb IDs while preserving their input order."""
-    with path.open("r", encoding="utf-8") as file:
-        payload = json.load(file)
-
-    movies = payload.get("movies", [])
-    if not isinstance(movies, list):
-        raise ValueError(f"'movies' must be a list in {path}")
-
-    imdb_ids: list[str] = []
-    seen: set[str] = set()
-
-    for movie in movies:
-        if not isinstance(movie, dict):
-            continue
-        imdb_id = movie.get("imdb_id")
-        if isinstance(imdb_id, str):
-            imdb_id = imdb_id.strip()
-            if imdb_id.startswith("tt") and imdb_id not in seen:
-                seen.add(imdb_id)
-                imdb_ids.append(imdb_id)
-
-    return imdb_ids
+def _record_id(record: dict) -> str | None:
+    value = record.get("imdbID") or record.get("imdb_id")
+    return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def _load_checkpoint(path: Path) -> list[dict[str, Any]]:
-    """Load previously fetched OMDb records, if a checkpoint exists."""
+def _load_records(path: Path) -> list[dict]:
     if not path.exists():
         return []
-
-    with path.open("r", encoding="utf-8") as file:
-        payload = json.load(file)
-
-    movies = payload.get("movies", [])
-    if not isinstance(movies, list):
-        raise ValueError(f"'movies' must be a list in checkpoint {path}")
-
-    return [movie for movie in movies if isinstance(movie, dict)]
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        rows = payload.get("movies", [])
+        return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+    except (OSError, json.JSONDecodeError, AttributeError):
+        LOGGER.exception("Could not read OMDb resume file %s", path)
+        return []
 
 
-def _not_found_path(checkpoint_path: Path) -> Path:
-    """Return the sidecar path for confirmed missing IMDb IDs."""
-    date_str = checkpoint_path.stem.removeprefix("omdb_movies_")
-    return checkpoint_path.with_name(f"omdb_skipped_ids_{date_str}.json")
-
-
-def _load_not_found_ids(path: Path) -> set[str]:
-    """Load IMDb IDs confirmed absent by OMDb."""
-    if not path.exists():
-        return set()
-    with path.open("r", encoding="utf-8") as file:
-        payload = json.load(file)
-    ids = payload.get("not_found_ids", [])
-    if not isinstance(ids, list):
-        raise ValueError(f"'not_found_ids' must be a list in {path}")
-    return {imdb_id for imdb_id in ids if isinstance(imdb_id, str)}
-
-
-def _save_not_found_ids(path: Path, imdb_ids: set[str]) -> None:
-    """Atomically persist confirmed missing IMDb IDs separately from movie records."""
-    temporary_path = path.with_suffix(path.suffix + ".tmp")
-    with temporary_path.open("w", encoding="utf-8") as file:
-        json.dump({"not_found_ids": sorted(imdb_ids)}, file, ensure_ascii=False, indent=4)
-    temporary_path.replace(path)
-
-
-def _save_checkpoint(path: Path, movies: list[dict[str, Any]]) -> None:
-    """Write fetched records in the standard OMDb output format."""
-    output = {
-        "file_name": f"OMDb Extract - {path.stem.removeprefix('omdb_movies_')}",
-        "total_fetched": len(movies),
-        "movies": movies,
-    }
-    temporary_path = path.with_suffix(path.suffix + ".tmp")
-    with temporary_path.open("w", encoding="utf-8") as file:
-        json.dump(output, file, ensure_ascii=False, indent=4)
-    temporary_path.replace(path)
-
-
-def process_omdb_movies_pipeline() -> dict[str, Any]:
-    """Fetch OMDb metadata for the latest TMDb movie list and checkpoint progress."""
-    output_dir = Path(RAW_DATA_DIR)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint_pattern = os.path.join(str(output_dir), "omdb_movies_*.json")
-    checkpoint_files = [Path(path) for path in glob.glob(checkpoint_pattern)]
-    if not checkpoint_files:
-        blobs = sorted(blob.name for blob in list_blobs("raw/omdb/omdb_movies_") if blob.name.endswith(".json"))
-        if blobs:
-            restored = output_dir / Path(blobs[-1]).name
-            if download_blob_to_local(blobs[-1], restored):
-                checkpoint_files = [restored]
-    output_path = (
-        max(checkpoint_files, key=os.path.getmtime)
-        if checkpoint_files
-        else output_dir / f"omdb_movies_{datetime.now().strftime('%m_%d_%Y')}.json"
+def _tmdb_records(*, restore_azure: bool = True) -> tuple[list[dict], list[Path]]:
+    files = (
+        resolve_source_files("tmdb", "tmdb_detailed_movies_*.json")
+        if restore_azure
+        else sorted(RAW_DATA_DIR.rglob("tmdb_detailed_movies_*.json"))
     )
-
-    source_path = _latest_tmdb_details_file()
-    imdb_ids = _load_imdb_ids(source_path)
-    movies = _load_checkpoint(output_path)
-    not_found_path = _not_found_path(output_path)
-    if not not_found_path.exists():
-        sidecar_name = f"raw/omdb/{not_found_path.name}"
-        if any(blob.name == sidecar_name for blob in list_blobs(sidecar_name)):
-            download_blob_to_local(sidecar_name, not_found_path)
-    not_found_ids = _load_not_found_ids(not_found_path)
-
-    fetched_ids = {
-        movie.get("imdbID")
-        for movie in movies
-        if isinstance(movie.get("imdbID"), str)
-    }
-
-    api_keys = list(OMDB_API_KEYS)
-    if not api_keys:
-        raise ValueError("OMDB_API_KEYS (or OMDB_API_KEY) is missing in .env")
-    active_key_index = 0
-    fetched_since_checkpoint = 0
-    session = _create_session()
-
-    LOGGER.info(
-        "Starting OMDb extraction",
-        extra={"event": "omdb_extraction_started", "source": "omdb"},
-    )
-
-    for imdb_id in imdb_ids:
-        if imdb_id in fetched_ids or imdb_id in not_found_ids:
+    latest: dict[str, dict] = {}
+    for path in files:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            rows = payload.get("movies", [])
+        except (OSError, json.JSONDecodeError, AttributeError):
+            LOGGER.exception("Could not read TMDb input %s", path)
             continue
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            imdb_id = row.get("imdb_id") if isinstance(row, dict) else None
+            if isinstance(imdb_id, str) and imdb_id.strip().startswith("tt"):
+                latest[imdb_id.strip()] = row
+    return list(latest.values()), files
 
-        key_attempts = 0
-        while key_attempts < len(api_keys):
-            params = {"i": imdb_id, "apikey": api_keys[active_key_index]}
 
-            try:
-                response = session.get(OMDB_URL, params=params, timeout=REQUEST_TIMEOUT)
-            except requests.RequestException:
-                LOGGER.exception(
-                    "OMDb transient request failure; IMDb ID remains eligible for a later run",
-                    extra={"event": "omdb_request_failed", "source": "omdb"},
-                )
-                break
-
-            if response.status_code in (401, 429):
-                LOGGER.warning(
-                    "OMDb key rejected or rate limited; rotating API key",
-                    extra={"event": "omdb_key_rotation", "source": "omdb"},
-                )
-                active_key_index = (active_key_index + 1) % len(api_keys)
-                key_attempts += 1
-                time.sleep(REQUEST_DELAY_SECONDS)
-                continue
-
-            try:
+def _fetch_record(imdb_id: str, keys: _KeyPool, limiter: _RequestLimiter) -> tuple[str, dict | None]:
+    transient_failures = 0
+    while True:
+        try:
+            key_index, key = keys.acquire()
+        except RuntimeError:
+            raise
+        limiter.wait()
+        try:
+            response = _session().get(OMDB_URL, params={"i": imdb_id, "apikey": key}, timeout=REQUEST_TIMEOUT)
+        except requests.RequestException:
+            transient_failures += 1
+            if transient_failures >= 3:
+                LOGGER.exception("OMDb transient request error for imdb_id=%s", imdb_id)
+                raise
+            time.sleep(min(2**(transient_failures - 1), 4))
+            continue
+        if response.status_code in (401, 429):
+            keys.exhaust(key_index, f"http_{response.status_code}")
+            LOGGER.warning("OMDb key exhausted by HTTP %s; rotating", response.status_code)
+            continue
+        if response.status_code in (500, 502, 503, 504):
+            transient_failures += 1
+            if transient_failures >= 3:
                 response.raise_for_status()
-                record = response.json()
-            except (requests.RequestException, ValueError):
-                LOGGER.exception(
-                    "OMDb returned an invalid response; skipping IMDb ID",
-                    extra={"event": "omdb_invalid_response", "source": "omdb"},
-                )
-                break
+            time.sleep(min(2**(transient_failures - 1), 4))
+            continue
+        response.raise_for_status()
+        try:
+            record = response.json()
+        except ValueError:
+            raise ValueError(f"OMDb returned invalid JSON for {imdb_id}")
+        if record.get("Response") == "False":
+            error = str(record.get("Error", ""))
+            if "request limit reached" in error.casefold():
+                keys.exhaust(key_index, "daily_request_limit")
+                LOGGER.warning("OMDb key reached its request limit; rotating")
+                continue
+            if error == "Movie not found!":
+                return "not_found", None
+            raise ValueError(f"OMDb rejected imdb_id={imdb_id}: {error}")
+        return "ok", record
 
-            if record.get("Response") == "False":
-                error = str(record.get("Error", ""))
-                if "Request limit reached" in error:
-                    LOGGER.warning(
-                        "OMDb request limit reached; rotating API key",
-                        extra={"event": "omdb_key_rotation", "source": "omdb"},
-                    )
-                    active_key_index = (active_key_index + 1) % len(api_keys)
-                    key_attempts += 1
-                    time.sleep(REQUEST_DELAY_SECONDS)
-                    continue
 
-                if error == "Movie not found!":
-                    not_found_ids.add(imdb_id)
-                    _save_not_found_ids(not_found_path, not_found_ids)
-                    upload_file_to_adls(not_found_path, f"raw/omdb/{not_found_path.name}")
-                    LOGGER.warning(
-                        "OMDb movie not found; skipping IMDb ID",
-                        extra={"event": "omdb_movie_not_found", "source": "omdb"},
-                    )
-                else:
-                    LOGGER.warning(
-                        "OMDb could not fetch movie: %s",
-                        error,
-                        extra={"event": "omdb_movie_skipped", "source": "omdb"},
-                    )
-                break
+def _save_outputs(
+    output_path: Path,
+    skipped_path: Path,
+    run_date: str,
+    records: dict[str, dict],
+    not_found: set[str],
+) -> None:
+    if records:
+        _atomic_json(output_path, {
+            "file_name": f"OMDb Extract - {run_date}",
+            "total_fetched": len(records),
+            "movies": list(records.values()),
+        })
+    if not_found:
+        _atomic_json(skipped_path, {"not_found_ids": sorted(not_found)})
 
-            movies.append(record)
-            fetched_ids.add(imdb_id)
-            fetched_since_checkpoint += 1
 
-            if fetched_since_checkpoint >= CHECKPOINT_INTERVAL:
-                _save_checkpoint(output_path, movies)
-                _save_not_found_ids(not_found_path, not_found_ids)
-                upload_file_to_adls(output_path, f"raw/omdb/{output_path.name}")
-                upload_file_to_adls(not_found_path, f"raw/omdb/{not_found_path.name}")
-                fetched_since_checkpoint = 0
-
-            break
-
-        else:
-            _save_checkpoint(output_path, movies)
-            _save_not_found_ids(not_found_path, not_found_ids)
-            upload_file_to_adls(output_path, f"raw/omdb/{output_path.name}")
-            upload_file_to_adls(not_found_path, f"raw/omdb/{not_found_path.name}")
-            LOGGER.error(
-                "All OMDb API keys are exhausted; progress saved. "
-                "Rerun the extractor after replenishing the keys.",
-                extra={"event": "omdb_keys_exhausted", "source": "omdb"},
-            )
-            raise RuntimeError(
-                "All OMDb API keys are exhausted before extraction completed; "
-                "progress was saved. Replenish the keys and rerun."
-            )
-
-        time.sleep(REQUEST_DELAY_SECONDS)
-
-    _save_checkpoint(output_path, movies)
-    _save_not_found_ids(not_found_path, not_found_ids)
-    upload_file_to_adls(output_path, f"raw/omdb/{output_path.name}")
-    upload_file_to_adls(not_found_path, f"raw/omdb/{not_found_path.name}")
-    LOGGER.info(
-        "OMDb extraction completed",
-        extra={"event": "omdb_extraction_completed", "source": "omdb"},
-    )
-    return {
-        "file_name": f"OMDb Extract - {output_path.stem.removeprefix('omdb_movies_')}",
-        "total_fetched": len(movies),
-        "movies": movies,
+def process_omdb_movies_pipeline(run_date: str | None = None, dry_run: bool = False) -> dict:
+    run_date = validate_run_date(run_date or date.today().isoformat())
+    started = datetime.now(timezone.utc)
+    state_ids = checkpointed_ids("omdb")
+    tmdb_rows, tmdb_files = _tmdb_records(restore_azure=not dry_run)  # local partitions first, Azure restore fallback if absent
+    if not tmdb_files:
+        raise FileNotFoundError("No TMDb detail partitions found locally or in Azure Bronze")
+    candidate_by_id = {
+        row["imdb_id"].strip(): row for row in tmdb_rows
+        if isinstance(row.get("imdb_id"), str) and row["imdb_id"].strip().startswith("tt")
     }
+    outdir = partition_dir(run_date, create=False)
+    output_path = outdir / f"omdb_movies_{run_date}.json"
+    skipped_path = outdir / f"omdb_skipped_ids_{run_date}.json"
+    records: dict[str, dict] = {}
+    for row in _load_records(output_path):
+        imdb_id = _record_id(row)
+        if imdb_id:
+            records[imdb_id] = row
+    not_found: set[str] = set()
+    if skipped_path.exists():
+        try:
+            not_found = {str(value) for value in json.loads(skipped_path.read_text(encoding="utf-8")).get("not_found_ids", []) if value}
+        except (OSError, json.JSONDecodeError, AttributeError):
+            LOGGER.exception("Could not read OMDb not-found file %s", skipped_path)
+    completed_output_ids = set(records) | not_found
+    state_ids |= completed_output_ids
+    candidates = set(candidate_by_id)
+    skipped_count = len(candidates & state_ids)
+    if dry_run:
+        print_dry_run("OMDb", len(candidates), skipped_count)
+        return {"source": "omdb", "candidate_count": len(candidates), "skipped_count": skipped_count}
+
+    # Repair state from durable output, never replacing any existing checkpoint IDs.
+    if completed_output_ids:
+        update_checkpoint("omdb", completed_output_ids)
+    pending = [imdb_id for imdb_id in candidate_by_id if imdb_id not in state_ids]
+    keys = _KeyPool(list(OMDB_API_KEYS))
+    if pending and keys.worker_count == 0:
+        raise ValueError("OMDB_API_KEYS (or OMDB_API_KEY) must configure at least one API key")
+    if not pending and not records and not not_found:
+        metrics = {"fetched": 0, "already_completed": skipped_count, "failed": 0, "candidates": len(candidates)}
+        metrics_path = write_run_metrics(run_date, "omdb", metrics)
+        upload_partitioned(upload_file_to_adls, metrics_path, run_date, "omdb")
+        return {"file_name": None, "total_fetched": 0, "movies": [], "metrics": metrics}
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    limiter = _RequestLimiter()
+    pending_ids: list[str] = []
+    failed = fetched = 0
+    futures = {}
+    with ThreadPoolExecutor(max_workers=max(1, min(2, keys.worker_count)), thread_name_prefix="omdb") as pool:
+        futures = {pool.submit(_fetch_record, imdb_id, keys, limiter): imdb_id for imdb_id in pending}
+        for future in as_completed(futures):
+            imdb_id = futures[future]
+            try:
+                result, record = future.result()
+                if result == "not_found":
+                    not_found.add(imdb_id)
+                    pending_ids.append(imdb_id)
+                elif record is not None:
+                    records[imdb_id] = record
+                    pending_ids.append(imdb_id)
+                    fetched += 1
+            except RuntimeError as exc:
+                failed += 1
+                LOGGER.error("OMDb request deferred because all keys are exhausted: %s", exc)
+            except (requests.RequestException, ValueError):
+                failed += 1
+                LOGGER.exception("OMDb extraction failed for imdb_id=%s", imdb_id)
+
+            completed_successes = sum(1 for item in pending_ids if item in records or item in not_found)
+            if completed_successes >= CHECKPOINT_INTERVAL:
+                batch_ids = [item for item in pending_ids if item in records or item in not_found]
+                _save_outputs(output_path, skipped_path, run_date, records, not_found)
+                upload_partitioned(upload_file_to_adls, output_path, run_date, "omdb") if records else None
+                upload_partitioned(upload_file_to_adls, skipped_path, run_date, "omdb") if not_found else None
+                update_checkpoint("omdb", batch_ids)
+                pending_ids = [item for item in pending_ids if item not in set(batch_ids)]
+
+    if pending_ids:
+        _save_outputs(output_path, skipped_path, run_date, records, not_found)
+        if records:
+            upload_partitioned(upload_file_to_adls, output_path, run_date, "omdb")
+        if not_found:
+            upload_partitioned(upload_file_to_adls, skipped_path, run_date, "omdb")
+        update_checkpoint("omdb", pending_ids)
+    elif records and (not output_path.exists() or len(_load_records(output_path)) != len(records)):
+        _save_outputs(output_path, skipped_path, run_date, records, not_found)
+        upload_partitioned(upload_file_to_adls, output_path, run_date, "omdb")
+
+    completed_at = datetime.now(timezone.utc)
+    metrics = {
+        "started_at_utc": started.isoformat(), "completed_at_utc": completed_at.isoformat(),
+        "duration_seconds": round((completed_at - started).total_seconds(), 3),
+        "candidates": len(candidates), "already_completed": skipped_count,
+        "fetched": fetched, "not_found": len(not_found), "failed": failed, **keys.metrics(),
+    }
+    metrics_path = write_run_metrics(run_date, "omdb", metrics)
+    upload_partitioned(upload_file_to_adls, metrics_path, run_date, "omdb")
+    LOGGER.info("OMDb extraction completed: %s", metrics, extra={"event": "omdb_extraction_completed", "source": "omdb"})
+    return {"file_name": output_path.name if records else None, "total_fetched": len(records), "movies": list(records.values()), "metrics": metrics}
 
 
-def extract_omdb() -> dict[str, Any]:
-    """Airflow entry point for the OMDb extraction pipeline."""
-    return process_omdb_movies_pipeline()
+def extract_omdb(run_date: str | None = None, dry_run: bool = False) -> dict:
+    return process_omdb_movies_pipeline(run_date, dry_run)
 
 
 if __name__ == "__main__":
-    extract_omdb()
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_run_arguments(parser)
+    args = parser.parse_args()
+    extract_omdb(args.run_date, args.dry_run)

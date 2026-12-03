@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import glob
+import argparse
 import json
 import logging
 import random
@@ -20,10 +21,25 @@ from urllib3.util.retry import Retry
 
 from src.utils.config import RAW_DATA_DIR, REQUEST_TIMEOUT
 from src.utils.azure_storage import list_blobs, download_blob_to_local, upload_file_to_adls
+from src.utils.extraction_state import (
+    add_run_arguments,
+    checkpointed_ids,
+    partition_dir,
+    print_dry_run,
+    resolve_source_files,
+    update_checkpoint,
+    upload_partitioned,
+    validate_run_date,
+    write_run_metrics,
+)
+from src.utils.extraction_state import (
+    add_run_arguments, checkpointed_ids, partition_dir, print_dry_run,
+    update_checkpoint, upload_partitioned, validate_run_date,
+)
 
 LOGGER = logging.getLogger(__name__)
 BASE_URL = "https://www.boxofficemojo.com"
-CHECKPOINT_INTERVAL = 25
+CHECKPOINT_INTERVAL = 100
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -54,7 +70,7 @@ def _create_session() -> requests.Session:
 
 def _latest_tmdb_details_file() -> Path:
     """Return the newest detailed TMDb input file in the configured raw folder."""
-    paths = [Path(p) for p in glob.glob(str(Path(RAW_DATA_DIR) / "tmdb_detailed_movies_*.json"))]
+    paths = list(Path(RAW_DATA_DIR).rglob("tmdb_detailed_movies_*.json"))
     if paths:
         return max(paths, key=lambda path: path.stat().st_mtime)
     blobs = sorted(blob.name for blob in list_blobs("raw/tmdb/tmdb_detailed_movies_") if blob.name.endswith(".json"))
@@ -77,6 +93,23 @@ def _load_imdb_ids(path: Path) -> list[str]:
         imdb_id = movie.get("imdb_id") if isinstance(movie, dict) else None
         if isinstance(imdb_id, str) and re.fullmatch(r"tt\d+", imdb_id.strip()):
             imdb_id = imdb_id.strip()
+            if imdb_id not in seen:
+                seen.add(imdb_id)
+                ids.append(imdb_id)
+    return ids
+
+
+def _all_tmdb_imdb_ids(restore_azure: bool = True) -> list[str]:
+    """Collect IDs from the baseline and every later TMDb partition."""
+    ids: list[str] = []
+    seen: set[str] = set()
+    paths = (
+        resolve_source_files("tmdb", "tmdb_detailed_movies_*.json")
+        if restore_azure
+        else sorted(Path(RAW_DATA_DIR).rglob("tmdb_detailed_movies_*.json"))
+    )
+    for path in paths:
+        for imdb_id in _load_imdb_ids(path):
             if imdb_id not in seen:
                 seen.add(imdb_id)
                 ids.append(imdb_id)
@@ -127,11 +160,12 @@ def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _save(output_path: Path, skipped_path: Path, movies: list[dict[str, Any]], skipped: set[str]) -> None:
-    _atomic_json(output_path, {
-        "file_name": f"Box Office Mojo Extract - {output_path.stem.removeprefix('bom_movies_')}",
-        "total_fetched": len(movies),
-        "movies": movies,
-    })
+    if movies:
+        _atomic_json(output_path, {
+            "file_name": f"Box Office Mojo Extract - {output_path.stem.removeprefix('bom_movies_')}",
+            "total_fetched": len(movies),
+            "movies": movies,
+        })
     _atomic_json(skipped_path, {"not_found_ids": sorted(skipped)})
 
 
@@ -259,58 +293,115 @@ def _scrape_movie(session: requests.Session, imdb_id: str) -> tuple[str, dict[st
     return "ok", record
 
 
-def _upload_to_azure(paths: tuple[Path, Path]) -> None:
-    """Best-effort upload of BOM raw files through the shared Azure helper."""
+def _upload_to_azure(paths: tuple[Path, ...], run_date: str) -> None:
     for path in paths:
-        upload_file_to_adls(path, f"raw/bom/{path.name}")
+        if path.is_file():
+            upload_partitioned(upload_file_to_adls, path, run_date, "bom")
 
 
-def extract_bom(limit: int | None = None) -> dict[str, Any]:
-    """Scrape BOM details for TMDb movies, checkpointing every 25 successes."""
-    source_path = _latest_tmdb_details_file()
-    imdb_ids = _load_imdb_ids(source_path)
+def extract_bom(
+    limit: int | None = None,
+    run_date: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Sequentially scrape new TMDb movie IDs, flushing every 100 successes."""
+    run_date = validate_run_date(run_date or datetime.now().date().isoformat())
+    started = datetime.now().astimezone()
+    imdb_ids = _all_tmdb_imdb_ids(restore_azure=not dry_run)
+    if not list(Path(RAW_DATA_DIR).rglob("tmdb_detailed_movies_*.json")):
+        raise FileNotFoundError("No TMDb detail partitions found locally or in Azure Bronze")
     if limit is not None:
         if limit < 0:
             raise ValueError("limit must be non-negative")
         imdb_ids = imdb_ids[:limit]
-    output_path, skipped_path = _output_paths()
-    movies = [row for row in _read_json(output_path, "movies") if isinstance(row, dict)]
-    skipped = {value for value in _read_json(skipped_path, "not_found_ids") if isinstance(value, str)}
-    completed = {row.get("imdb_id") for row in movies if isinstance(row.get("imdb_id"), str)}
+
+    state_ids = checkpointed_ids("bom")
+    outdir = partition_dir(run_date, create=False)
+    output_path = outdir / f"bom_movies_{run_date}.json"
+    skipped_path = outdir / f"bom_skipped_ids_{run_date}.json"
+    movie_by_id: dict[str, dict[str, Any]] = {}
+    raw_output_rows = _read_json(output_path, "movies")
+    for row in raw_output_rows:
+        imdb_id = row.get("imdb_id") if isinstance(row, dict) else None
+        if isinstance(imdb_id, str) and imdb_id.strip():
+            movie_by_id[imdb_id.strip()] = row
+    skipped = {str(value).strip() for value in _read_json(skipped_path, "not_found_ids") if str(value).strip()}
+    output_ids = set(movie_by_id) | skipped
+    state_ids |= output_ids
+    already_completed = len(set(imdb_ids) & state_ids)
+    if dry_run:
+        print_dry_run("BOM", len(set(imdb_ids)), already_completed)
+        return {"source": "bom", "candidate_count": len(set(imdb_ids)), "skipped_count": already_completed}
+
+    if output_ids:
+        update_checkpoint("bom", output_ids)
+    pending = [imdb_id for imdb_id in imdb_ids if imdb_id not in state_ids]
+    if not pending:
+        LOGGER.info("BOM found no new IMDb IDs", extra={"event": "bom_no_new_ids", "source": "bom"})
+
+    outdir.mkdir(parents=True, exist_ok=True)
+    source_files = resolve_source_files("tmdb", "tmdb_detailed_movies_*.json")
+    source_name = source_files[-1].name if source_files else "TMDb Bronze"
     session = _create_session()
-    since_checkpoint = 0
-    LOGGER.info("Starting BOM extraction from %s", source_path.name, extra={"event": "bom_extraction_started", "source": "bom"})
-    for imdb_id in imdb_ids:
-        if imdb_id in completed or imdb_id in skipped:
-            continue
+    pending_ids: list[str] = []
+    since_flush = 0
+    failed = not_found_count = fetched = 0
+
+    def flush() -> None:
+        if not pending_ids:
+            return
+        _save(output_path, skipped_path, list(movie_by_id.values()), skipped)
+        _upload_to_azure((output_path, skipped_path), run_date)
+        update_checkpoint("bom", pending_ids)
+        pending_ids.clear()
+
+    LOGGER.info("Starting BOM extraction from %s", source_name, extra={"event": "bom_extraction_started", "source": "bom"})
+    for imdb_id in pending:
         try:
             outcome, record = _scrape_movie(session, imdb_id)
         except requests.RequestException:
-            LOGGER.exception("BOM request failed; ID remains eligible for a later run", extra={"event": "bom_request_failed", "source": "bom"})
+            failed += 1
+            LOGGER.exception("BOM request failed for imdb_id=%s", imdb_id, extra={"event": "bom_request_failed", "source": "bom"})
             continue
         if outcome == "missing":
             skipped.add(imdb_id)
-            _save(output_path, skipped_path, movies, skipped)
-            continue
-        if outcome == "ok" and record is not None:
-            movies.append(record)
-            completed.add(imdb_id)
-            since_checkpoint += 1
-            if since_checkpoint >= CHECKPOINT_INTERVAL:
-                _save(output_path, skipped_path, movies, skipped)
-                _upload_to_azure((output_path, skipped_path))
-                since_checkpoint = 0
-    _save(output_path, skipped_path, movies, skipped)
-    _upload_to_azure((output_path, skipped_path))
-    LOGGER.info("BOM extraction completed", extra={"event": "bom_extraction_completed", "source": "bom"})
-    return {"file_name": f"Box Office Mojo Extract - {output_path.stem.removeprefix('bom_movies_')}",
-            "total_fetched": len(movies), "movies": movies}
+            pending_ids.append(imdb_id)
+            not_found_count += 1
+        elif outcome == "ok" and record is not None:
+            movie_by_id[imdb_id] = record
+            pending_ids.append(imdb_id)
+            since_flush += 1
+            fetched += 1
+        else:
+            failed += 1
+        if since_flush >= CHECKPOINT_INTERVAL:
+
+            flush()
+            since_flush = 0
+
+    # Persist the remainder once, including confirmed 404 IDs and any resumed deduped rows.
+    if pending_ids:
+        flush()
+    elif movie_by_id and output_path.exists() and len(raw_output_rows) != len(movie_by_id):
+        _save(output_path, skipped_path, list(movie_by_id.values()), skipped)
+        _upload_to_azure((output_path, skipped_path), run_date)
+
+    finished = datetime.now().astimezone()
+    metrics = {
+        "started_at": started.isoformat(), "finished_at": finished.isoformat(),
+        "duration_seconds": round((finished - started).total_seconds(), 3),
+        "candidates": len(set(imdb_ids)), "already_completed": already_completed,
+        "fetched": fetched, "not_found": not_found_count, "failed_or_deferred": failed,
+    }
+    metrics_path = write_run_metrics(run_date, "bom", metrics)
+    upload_partitioned(upload_file_to_adls, metrics_path, run_date, "bom")
+    LOGGER.info("BOM extraction completed: %s", metrics, extra={"event": "bom_extraction_completed", "source": "bom"})
+    return {"file_name": output_path.name if output_path.exists() else None, "total_fetched": len(movie_by_id), "movies": list(movie_by_id.values()), "metrics": metrics}
 
 
 if __name__ == "__main__":
-    import argparse
-
     parser = argparse.ArgumentParser(description=__doc__)
+    add_run_arguments(parser)
     parser.add_argument("--limit", type=int, default=None, help="Maximum number of input movies to process")
     args = parser.parse_args()
-    extract_bom(limit=args.limit)
+    extract_bom(limit=args.limit, run_date=args.run_date, dry_run=args.dry_run)
