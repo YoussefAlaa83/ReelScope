@@ -1,8 +1,9 @@
 FROM apache/spark:3.5.3
 
-# config.py loads .env through python-dotenv; Compose supplies its values as well.
+# Transform imports PyArrow directly for single-file Parquet output. Keep its
+# version within Spark 3.5's supported range. config.py uses python-dotenv.
 USER root
-RUN python3 -m pip install --no-cache-dir python-dotenv
+RUN python3 -m pip install --no-cache-dir python-dotenv "pyarrow>=4,<13"
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*

@@ -11,15 +11,27 @@ x-airflow-common: &airflow-common
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER:-airflow}:${AIRFLOW_DB_PASSWORD:-airflow}@postgres-airflow:5432/${AIRFLOW_DB_NAME:-airflow}
     PYTHONPATH: /opt/airflow
     PYTHONUNBUFFERED: "1"
+    # Containers reach the Windows host through Docker Desktop DNS. SQL auth is
+    # the default for Linux containers; set SQLSERVER_DOCKER_TRUSTED_CONNECTION=true
+    # only when a working Kerberos/Integrated Authentication setup is available.
+    SQLSERVER_HOST: ${SQLSERVER_DOCKER_HOST:-host.docker.internal\SQLEXPRESS}
+    SQLSERVER_DATABASE: ${SQLSERVER_DATABASE:-ReelScope_DW}
+    SQLSERVER_TRUSTED_CONNECTION: ${SQLSERVER_DOCKER_TRUSTED_CONNECTION:-false}
+    SQLSERVER_ODBC_DRIVER: ${SQLSERVER_ODBC_DRIVER:-auto}
+    SQLSERVER_USER: ${SQLSERVER_USER:-}
+    SQLSERVER_PASSWORD: ${SQLSERVER_PASSWORD:-}
   user: "${AIRFLOW_UID:-50000}:0"
   group_add:
     - "${DOCKER_GID:-0}"
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
   volumes:
     - ./dags:/opt/airflow/dags
     - ./src:/opt/airflow/src
     - ./data:/opt/airflow/data
     - ./.env:/opt/airflow/.env
     - /var/run/docker.sock:/var/run/docker.sock
+    - ./sql:/opt/airflow/sql
   networks:
     - reelscope-spark
 
