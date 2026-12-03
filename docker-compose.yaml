@@ -1,0 +1,150 @@
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: Dockerfile.airflow
+  image: reelscope-airflow:2.10.4
+  env_file:
+    - .env
+  environment:
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER:-airflow}:${AIRFLOW_DB_PASSWORD:-airflow}@postgres-airflow:5432/${AIRFLOW_DB_NAME:-airflow}
+    PYTHONPATH: /opt/airflow
+    PYTHONUNBUFFERED: "1"
+  user: "${AIRFLOW_UID:-50000}:0"
+  group_add:
+    - "${DOCKER_GID:-0}"
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./src:/opt/airflow/src
+    - ./data:/opt/airflow/data
+    - ./.env:/opt/airflow/.env
+    - /var/run/docker.sock:/var/run/docker.sock
+  networks:
+    - reelscope-spark
+
+services:
+  spark-master:
+    build:
+      context: .
+      dockerfile: Dockerfile.spark
+    image: reelscope-spark:3.5.3
+    container_name: reelscope-spark-master
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+      SPARK_MASTER_HOST: spark-master
+      SPARK_MASTER_PORT: "7077"
+      SPARK_MASTER_WEBUI_PORT: "8081"
+      SPARK_MASTER_URL: spark://spark-master:7077
+      PYTHONPATH: /opt/spark/work-dir
+      SPARK_SUBMIT_OPTS: >-
+        -Dspark.jars.ivy=/tmp/.ivy2
+        -Dsun.net.client.defaultConnectTimeout=60000
+        -Dsun.net.client.defaultReadTimeout=60000
+    env_file:
+      - .env
+    working_dir: /opt/spark/work-dir
+    volumes:
+      - ./:/opt/spark/work-dir
+      - ./data:/opt/spark/work-dir/data
+      - ivy_cache:/tmp/.ivy2
+    ports:
+      - "8081:8081"
+      - "7077:7077"
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master", "--host", "spark-master", "--port", "7077", "--webui-port", "8081"]
+    networks:
+      - reelscope-spark
+
+  spark-worker:
+    image: reelscope-spark:3.5.3
+    container_name: reelscope-spark-worker
+    depends_on:
+      - spark-master
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+      SPARK_WORKER_CORES: "2"
+      SPARK_WORKER_MEMORY: 2g
+      PYTHONPATH: /opt/spark/work-dir
+      SPARK_SUBMIT_OPTS: >-
+        -Dspark.jars.ivy=/tmp/.ivy2
+        -Dsun.net.client.defaultConnectTimeout=60000
+        -Dsun.net.client.defaultReadTimeout=60000
+    env_file:
+      - .env
+    working_dir: /opt/spark/work-dir
+    volumes:
+      - ./:/opt/spark/work-dir
+      - ./data:/opt/spark/work-dir/data
+      - ivy_cache:/tmp/.ivy2
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
+    networks:
+      - reelscope-spark
+
+  postgres-airflow:
+    image: postgres:15
+    container_name: reelscope-airflow-postgres
+    environment:
+      POSTGRES_USER: "${AIRFLOW_DB_USER:-airflow}"
+      POSTGRES_PASSWORD: "${AIRFLOW_DB_PASSWORD:-airflow}"
+      POSTGRES_DB: "${AIRFLOW_DB_NAME:-airflow}"
+    volumes:
+      - postgres_airflow_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${AIRFLOW_DB_USER:-airflow} -d ${AIRFLOW_DB_NAME:-airflow}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - reelscope-spark
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: reelscope-airflow-init
+    depends_on:
+      postgres-airflow:
+        condition: service_healthy
+    restart: "no"
+    command:
+      - bash
+      - -c
+      - |
+        set -euo pipefail
+        airflow db migrate
+        if airflow users list --output json | python -c 'import json,sys; users=json.load(sys.stdin); sys.exit(not any(user.get("username") == "admin" for user in users))'; then
+          echo "Airflow admin user already exists"
+        else
+          airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@example.com
+        fi
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: reelscope-airflow-webserver
+    depends_on:
+      postgres-airflow:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    ports:
+      - "8080:8080"
+    command: ["airflow", "webserver"]
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: reelscope-airflow-scheduler
+    depends_on:
+      postgres-airflow:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    command: ["airflow", "scheduler"]
+    restart: unless-stopped
+
+volumes:
+  ivy_cache:
+  postgres_airflow_data:
+
+networks:
+  reelscope-spark:
+    driver: bridge

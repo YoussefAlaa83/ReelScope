@@ -1,0 +1,22 @@
+FROM apache/spark:3.5.3
+
+# config.py loads .env through python-dotenv; Compose supplies its values as well.
+USER root
+RUN python3 -m pip install --no-cache-dir python-dotenv
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Spark 3.5.3 uses Hadoop 3.3.4. Bundle ABFS and its Azure dependencies in
+# Spark's shared jars directory so both master and worker load them at startup.
+RUN curl --fail --location --retry 3 --output /opt/spark/jars/hadoop-azure-3.3.4.jar \
+      https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-azure/3.3.4/hadoop-azure-3.3.4.jar \
+    && curl --fail --location --retry 3 --output /opt/spark/jars/azure-storage-8.6.6.jar \
+      https://repo1.maven.org/maven2/com/microsoft/azure/azure-storage/8.6.6/azure-storage-8.6.6.jar \
+    && curl --fail --location --retry 3 --output /opt/spark/jars/jetty-util-ajax-9.4.43.v20210629.jar \
+      https://repo1.maven.org/maven2/org/eclipse/jetty/jetty-util-ajax/9.4.43.v20210629/jetty-util-ajax-9.4.43.v20210629.jar \
+    && curl --fail --location --retry 3 --output /opt/spark/jars/wildfly-openssl-1.0.7.Final.jar \
+      https://repo1.maven.org/maven2/org/wildfly/openssl/wildfly-openssl/1.0.7.Final/wildfly-openssl-1.0.7.Final.jar
+
+RUN mkdir -p /tmp/.ivy2 && chown -R spark:spark /tmp/.ivy2
+USER spark

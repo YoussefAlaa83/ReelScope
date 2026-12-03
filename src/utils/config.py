@@ -37,7 +37,11 @@ AZURE_CONTAINER_GOLD = os.getenv("AZURE_CONTAINER_GOLD", "gold").strip() or "gol
 
 DATA_DIR = PROJECT_ROOT / "data"
 RAW_DATA_DIR = DATA_DIR / "raw"
+CHECKPOINT_DIR = DATA_DIR / "checkpoints"
+EXTRACTION_STATE_PATH = CHECKPOINT_DIR / "extraction_state.json"
+OMDB_DAILY_USAGE_PATH = CHECKPOINT_DIR / "omdb_daily_usage.json"
 RAW_DATA_DIR.mkdir(parents=True, exist_ok=True)
+CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
 
 
 class JsonFormatter(logging.Formatter):

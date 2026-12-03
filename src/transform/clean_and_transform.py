@@ -1,64 +1,237 @@
-import glob
-import fnmatch
 import os
 import json
 import logging
-from io import BytesIO
+import re
 from datetime import datetime, timezone
 
 from pyspark.sql import SparkSession
 from pyspark.sql import Window
 from pyspark.sql import functions as F
 
-from src.utils.azure_storage import upload_bytes_to_adls, download_blob_to_local, list_blobs
-from src.utils.config import AZURE_CONTAINER_SILVER, DATA_DIR, RAW_DATA_DIR
+from src.utils.config import DATA_DIR, RAW_DATA_DIR
 
 PROCESSED_DIR = DATA_DIR / "processed"
 LOGGER = logging.getLogger(__name__)
 
-def download_bronze_files():
-    """Resolve each required latest Bronze input, preferring cached local files."""
-    patterns = ("tmdb_detailed_movies_*.json", "omdb_movies_*.json", "bom_movies_*.json")
+# Explicit Parquet contract for every Silver table. Keep this aligned with the
+# table projections below and with TABLE_KEYS in the Gold loader.
+SILVER_OUTPUT_SCHEMA = {
+    "dim_date": {
+        "date_key": "bigint",
+        "full_date": "date",
+        "year": "bigint",
+        "quarter": "bigint",
+        "month": "bigint",
+        "month_name": "string",
+        "decade": "string",
+    },
+    "dim_distributor": {
+        "distributor_key": "bigint",
+        "distributor_name": "string",
+    },
+    "dim_genre": {"genre_id": "bigint", "genre_name": "string"},
+    "dim_production_company": {
+        "company_id": "bigint",
+        "company_name": "string",
+        "origin_country": "string",
+    },
+    "dim_person": {
+        "person_id": "bigint",
+        "person_name": "string",
+        "gender": "bigint",
+        "known_for_department": "string",
+        "popularity": "double",
+    },
+    "fact_movies": {
+        "imdb_id": "string",
+        "tmdb_id": "bigint",
+        "release_date_key": "bigint",
+        "distributor_key": "bigint",
+        "title": "string",
+        "original_language": "string",
+        "mpaa_rating": "string",
+        "awards_summary": "string",
+        "poster_url": "string",
+        "budget": "bigint",
+        "domestic_revenue": "bigint",
+        "international_revenue": "bigint",
+        "worldwide_revenue": "bigint",
+        "opening_weekend": "bigint",
+        "oscar_wins": "bigint",
+        "total_wins": "bigint",
+        "nominations_count": "bigint",
+        "has_oscar_win": "boolean",
+        "budget_tier": "string",
+        "domestic_share_pct": "double",
+        "international_share_pct": "double",
+        "consensus_rating": "double",
+        "etl_loaded_at": "timestamp_ntz",
+        "profit": "bigint",
+        "roi_percentage": "double",
+        "runtime_minutes": "bigint",
+        "tmdb_rating": "double",
+        "tmdb_votes": "bigint",
+        "imdb_rating": "double",
+        "imdb_votes": "bigint",
+        "metascore": "double",
+        "rotten_tomatoes_score": "double",
+        "popularity": "double",
+    },
+    "bridge_movie_genre": {"imdb_id": "string", "genre_id": "bigint"},
+    "bridge_movie_company": {"imdb_id": "string", "company_id": "bigint"},
+    "bridge_movie_cast_crew": {
+        "imdb_id": "string",
+        "person_id": "bigint",
+        "role": "string",
+        "character_name": "string",
+        "billing_order": "bigint",
+    },
+}
+
+_INTEGER_SPARK_TYPES = {"tinyint", "smallint", "int", "bigint"}
+_NUMERIC_SPARK_TYPES = _INTEGER_SPARK_TYPES | {"float", "double"}
+_SAFE_SOURCE_TYPES = {
+    "bigint": _INTEGER_SPARK_TYPES,
+    "double": _NUMERIC_SPARK_TYPES,
+    "timestamp_ntz": {"timestamp", "timestamp_ntz"},
+    "date": {"date"},
+    "string": {"string"},
+    "boolean": {"boolean"},
+}
+
+
+def enforce_silver_schema(tables):
+    """Validate each output projection and cast it to the Silver type contract."""
+    missing_tables = set(SILVER_OUTPUT_SCHEMA) - set(tables)
+    unexpected_tables = set(tables) - set(SILVER_OUTPUT_SCHEMA)
+    if missing_tables or unexpected_tables:
+        raise ValueError(
+            f"Silver table set mismatch; missing={sorted(missing_tables)}, "
+            f"unexpected={sorted(unexpected_tables)}"
+        )
+
+    enforced = {}
+    for table_name, expected_columns in SILVER_OUTPUT_SCHEMA.items():
+        frame = tables[table_name]
+        missing_columns = set(expected_columns) - set(frame.columns)
+        unexpected_columns = set(frame.columns) - set(expected_columns)
+        if missing_columns or unexpected_columns:
+            raise ValueError(
+                f"Silver schema columns mismatch for {table_name}; "
+                f"missing={sorted(missing_columns)}, "
+                f"unexpected={sorted(unexpected_columns)}"
+            )
+
+        casts = []
+        for column_name, target_type in expected_columns.items():
+            source_type = frame.schema[column_name].dataType.simpleString().casefold()
+            allowed_types = _SAFE_SOURCE_TYPES[target_type]
+            if source_type not in allowed_types and not (
+                target_type == "double" and source_type.startswith("decimal(")
+            ):
+                raise TypeError(
+                    f"Cannot safely cast {table_name}.{column_name} from "
+                    f"{source_type} to {target_type}"
+                )
+            casts.append(F.col(column_name).cast(target_type).alias(column_name))
+        enforced[table_name] = frame.select(*casts)
+    return enforced
+
+
+def download_bronze_files(spark):
+    """Resolve all legacy and date-partitioned raw source files."""
+    sources = {
+        "tmdb_detailed_movies_*.json": "tmdb_detailed_movies_",
+        "omdb_movies_*.json": "omdb_movies_",
+        "bom_movies_*.json": "bom_movies_",
+    }
     RAW_DATA_DIR.mkdir(parents=True, exist_ok=True)
     resolved = {}
-    for pattern in patterns:
-        local_matches = sorted(RAW_DATA_DIR.glob(pattern), key=lambda p: (p.stat().st_mtime, p.name))
-        if local_matches:
-            resolved[pattern] = local_matches[-1]
+    account = os.getenv("AZURE_STORAGE_ACCOUNT_NAME", "reelscopedatalake2026").strip()
+    container = os.getenv("AZURE_CONTAINER_BRONZE", "bronze").strip() or "bronze"
+    use_adls = bool(os.getenv("AZURE_STORAGE_ACCOUNT_KEY", "").strip())
+    jvm = spark._jvm
+    hadoop_conf = spark._jsc.hadoopConfiguration()
+    bronze_files = None
+    for pattern, filename_prefix in sources.items():
+        local_matches = sorted(RAW_DATA_DIR.rglob(pattern), key=lambda p: (str(p.parent), p.name))
+        if local_matches and not use_adls:
+            resolved[pattern] = [str(path) for path in local_matches]
             continue
-        matching = [b for b in list_blobs(container="bronze") if fnmatch.fnmatch(b.name.rsplit("/", 1)[-1], pattern)]
-        matching.sort(key=lambda b: (getattr(b, "last_modified", None) or datetime.min.replace(tzinfo=timezone.utc), b.name))
-        if matching:
-            blob = matching[-1]
-            local_path = RAW_DATA_DIR / blob.name.rsplit("/", 1)[-1]
-            if download_blob_to_local(blob.name, local_path, container="bronze"):
-                resolved[pattern] = local_path
+        if not account:
+            if local_matches:
+                resolved[pattern] = [str(path) for path in local_matches]
                 continue
-        raise FileNotFoundError(f"No input matching {pattern} found in {RAW_DATA_DIR} or Azure Bronze")
+            raise ValueError("AZURE_STORAGE_ACCOUNT_NAME must be set to read Bronze data from ADLS")
+        # Extractors upload these basenames with explicit blob names. Search the
+        # Bronze filesystem recursively so the resolver also handles accounts
+        # where the upload prefix is flattened or nested differently.
+        if bronze_files is None:
+            root_uri = f"abfss://{container}@{account}.dfs.core.windows.net/"
+            try:
+                root = jvm.org.apache.hadoop.fs.Path(root_uri)
+                filesystem = root.getFileSystem(hadoop_conf)
+                bronze_files = []
+                if filesystem.exists(root):
+                    iterator = filesystem.listFiles(root, True)
+                    while iterator.hasNext():
+                        status = iterator.next()
+                        if status.isFile() and status.getPath().getName().endswith(".json"):
+                            bronze_files.append(status)
+            except Exception as exc:
+                LOGGER.warning("Cannot enumerate Bronze via Hadoop; using mounted local files where available: %s", exc)
+                bronze_files = []
+        candidates = [
+            status for status in bronze_files
+            if status.getPath().getName().startswith(filename_prefix)
+        ]
+        if not candidates:
+            if local_matches:
+                resolved[pattern] = [str(path) for path in local_matches]
+                continue
+            raise FileNotFoundError(
+                f"No {filename_prefix}MM_DD_YYYY.json file found anywhere in Bronze container"
+            )
+        def partition_key(status):
+            path = status.getPath().toString()
+            match = re.search(r"/(\d{4}-\d{2}-\d{2})/", path)
+            return (match.group(1) if match else "0000-00-00", status.getModificationTime(), path)
+        remote_paths = [status.getPath().toString() for status in sorted(candidates, key=partition_key)]
+        resolved[pattern] = [str(path) for path in local_matches] + remote_paths
     return resolved
 
+
+def _read_latest_partition_records(spark, paths, id_column):
+    """Read envelope JSON files and retain the newest partition per source ID."""
+    from pyspark.sql import Window
+
+    frame = (spark.read.option("multiLine", True).json(paths)
+             .select(F.explode("movies").alias("m"), F.input_file_name().alias("_source_path"))
+             .select("m.*", F.regexp_extract("_source_path", r"/(\d{4}-\d{2}-\d{2})/", 1).alias("_partition_date")))
+    if id_column not in frame.columns:
+        raise ValueError(f"Bronze source files do not contain expected identifier column {id_column!r}")
+    window = Window.partitionBy(F.col(id_column)).orderBy(F.col("_partition_date").desc())
+    return (frame.withColumn("_partition_rank", F.row_number().over(window))
+            .filter((F.col(id_column).isNull()) | (F.col("_partition_rank") == 1))
+            .drop("_partition_date", "_partition_rank", "_source_path"))
+
 def get_spark():
-    """Start a local Spark session."""
+    """Start Spark with Hadoop ABFS support and credentials from the environment."""
+    account = os.getenv("AZURE_STORAGE_ACCOUNT_NAME", "reelscopedatalake2026").strip()
+    account_key = os.getenv("AZURE_STORAGE_ACCOUNT_KEY", "").strip()
+    if not account_key:
+        raise ValueError("AZURE_STORAGE_ACCOUNT_KEY is required for ADLS Gen2 access")
+    account_host = f"{account}.dfs.core.windows.net"
+    # Spark's spark.hadoop.* prefix maps this to Hadoop's
+    # fs.azure.account.key.<account>.dfs.core.windows.net property.
     return (SparkSession.builder
             .appName("ReelScope_Silver_Transform")
-            .master("local[*]")
+            .master(os.getenv("SPARK_MASTER_URL", "local[*]").strip())
             .config("spark.driver.memory", "4g")
+            .config("spark.sql.timestampType", "TIMESTAMP_NTZ")
+            .config("spark.hadoop.fs.azure.account.key." + account_host, account_key)
+            .config("spark.hadoop.fs.azure.account.auth.type." + account_host, "SharedKey")
             .getOrCreate())
-
-def latest_file(pattern):
-    """Newest file in data/raw that matches the pattern (None if missing)."""
-    files = sorted(glob.glob(os.path.join(str(RAW_DATA_DIR), pattern)), key=os.path.getmtime)
-    return files[-1] if files else None
-
-
-def read_movies(spark, pattern):
-    """Read a raw JSON file ({"movies": [...]}) into a DataFrame with one row per movie."""
-    path = latest_file(pattern)
-    if path is None:
-        print("No file found for", pattern)
-        return None
-    raw = spark.read.option("multiLine", True).json(path)
-    return raw.select(F.explode("movies").alias("m")).select("m.*")
 
 def clean_tmdb(tmdb):
     """One row per movie: valid imdb_id, no duplicates, 0 -> null, real date type."""
@@ -265,8 +438,10 @@ def build_fact(movies, omdb, bom):
         F.when(worldwide > 0, F.round(domestic / worldwide * 100, 2)).alias("domestic_share_pct"),
         F.when(worldwide > 0, F.round(international / worldwide * 100, 2)).alias("international_share_pct"),
         F.round((F.col("imdb_rating") + F.col("vote_average")) / 2, 2).alias("consensus_rating"),
-        F.current_timestamp().alias("etl_loaded_at"),
-        F.when((budget > 0) & (worldwide > 0), worldwide - budget).alias("profit"),
+        F.current_timestamp().cast("timestamp_ntz").alias("etl_loaded_at"),
+        F.when((budget > 0) & (worldwide > 0), worldwide - budget)
+        .cast("bigint")
+        .alias("profit"),
         F.when((budget > 0) & (worldwide > 0), F.round((worldwide - budget) / budget * 100, 2)).alias("roi_percentage"),
         F.col("runtime").alias("runtime_minutes"),
         F.col("vote_average").alias("tmdb_rating"),
@@ -315,46 +490,31 @@ def check_integrity(tables):
 
 
 def write_silver(tables, upload=True):
-    """Serialize each table to in-memory Parquet and upload it to Azure Silver."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
+    """Write each transformed table as Parquet to the ADLS Gen2 Silver layer."""
+    account = os.getenv("AZURE_STORAGE_ACCOUNT_NAME", "reelscopedatalake2026").strip()
+    if not account:
+        raise ValueError("AZURE_STORAGE_ACCOUNT_NAME must be configured for Silver output")
+    prefix = os.getenv("SILVER_OUTPUT_PREFIX", "").strip().strip("/")
+    output_root = f"{prefix}/" if prefix else ""
     for name, df in tables.items():
-        rows = [row.asDict(recursive=True) for row in df.toLocalIterator()]
-        if rows:
-            table = pa.Table.from_pylist(rows)
-        else:
-            table = pa.Table.from_pylist(
-                [], schema=pa.schema([pa.field(field.name, pa.null()) for field in df.schema.fields])
-            )
-        payload = BytesIO()
-        pq.write_table(table, payload)
-        parquet_bytes = payload.getvalue()
-        print("serialized", name + ".parquet", "rows:", len(rows))
         if upload:
-            uploaded = upload_bytes_to_adls(
-                parquet_bytes,
-                name + ".parquet",
-                container=AZURE_CONTAINER_SILVER,
-                overwrite=True,
-            )
-            if not uploaded:
-                raise RuntimeError(f"Azure Silver upload failed for {name}.parquet")
-            print("uploaded to Azure silver:", uploaded)
+            destination = f"abfss://silver@{account}.dfs.core.windows.net/{output_root}{name}"
+            df.write.mode("overwrite").parquet(destination)
+            LOGGER.info("Wrote Silver table %s to %s", name, destination, extra={"event": "silver_table_written"})
 
 
 
 def run_spark_transformation():
     """Main entry point for the Silver transformation."""
-    resolved_inputs = download_bronze_files()
     spark = get_spark()
     movies = None
 
     try:
+        resolved_inputs = download_bronze_files(spark)
         # Read raw source files
-        tmdb_raw = spark.read.option("multiLine", True).json(str(resolved_inputs["tmdb_detailed_movies_*.json"])).select(F.explode("movies").alias("m")).select("m.*")
-        omdb_raw = spark.read.option("multiLine", True).json(str(resolved_inputs["omdb_movies_*.json"])).select(F.explode("movies").alias("m")).select("m.*")
-        bom_raw = spark.read.option("multiLine", True).json(str(resolved_inputs["bom_movies_*.json"])).select(F.explode("movies").alias("m")).select("m.*")
+        tmdb_raw = _read_latest_partition_records(spark, resolved_inputs["tmdb_detailed_movies_*.json"], "id")
+        omdb_raw = _read_latest_partition_records(spark, resolved_inputs["omdb_movies_*.json"], "imdbID")
+        bom_raw = _read_latest_partition_records(spark, resolved_inputs["bom_movies_*.json"], "imdb_id")
 
         # Stop early if any required source is missing
         missing = [
@@ -404,6 +564,7 @@ def run_spark_transformation():
             "bridge_movie_company": bridge_company,
             "bridge_movie_cast_crew": bridge_person,
         }
+        tables = enforce_silver_schema(tables)
         tables = {name: frame.cache() for name, frame in tables.items()}
 
         source_counts = {"tmdb": movies.count(), "omdb": omdb.count(), "bom": bom.count()}
