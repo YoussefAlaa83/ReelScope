@@ -26,3 +26,5 @@ venv/
 # ملفات سجلات Airflow
 logs/
 *.log
+
+data/checkpoints/
