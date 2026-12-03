@@ -2,7 +2,11 @@ import os
 import json
 import logging
 import re
+import argparse
 from datetime import datetime, timezone
+
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from pyspark.sql import SparkSession
 from pyspark.sql import Window
@@ -138,8 +142,8 @@ def enforce_silver_schema(tables):
     return enforced
 
 
-def download_bronze_files(spark):
-    """Resolve all legacy and date-partitioned raw source files."""
+def download_bronze_files(spark, local_only=False):
+    """Resolve local raw partitions first, using ADLS only for missing sources."""
     sources = {
         "tmdb_detailed_movies_*.json": "tmdb_detailed_movies_",
         "omdb_movies_*.json": "omdb_movies_",
@@ -147,17 +151,22 @@ def download_bronze_files(spark):
     }
     RAW_DATA_DIR.mkdir(parents=True, exist_ok=True)
     resolved = {}
-    account = os.getenv("AZURE_STORAGE_ACCOUNT_NAME", "reelscopedatalake2026").strip()
+    account = os.getenv("AZURE_STORAGE_ACCOUNT_NAME", "").strip()
     container = os.getenv("AZURE_CONTAINER_BRONZE", "bronze").strip() or "bronze"
-    use_adls = bool(os.getenv("AZURE_STORAGE_ACCOUNT_KEY", "").strip())
+    use_adls = bool(os.getenv("AZURE_STORAGE_ACCOUNT_KEY", "").strip()) and not local_only
     jvm = spark._jvm
     hadoop_conf = spark._jsc.hadoopConfiguration()
     bronze_files = None
     for pattern, filename_prefix in sources.items():
         local_matches = sorted(RAW_DATA_DIR.rglob(pattern), key=lambda p: (str(p.parent), p.name))
-        if local_matches and not use_adls:
+        if local_matches:
             resolved[pattern] = [str(path) for path in local_matches]
             continue
+        if local_only or not use_adls:
+            raise FileNotFoundError(
+                f"No local {filename_prefix}*.json files found under {RAW_DATA_DIR}; "
+                "Azure fallback is disabled or not configured"
+            )
         if not account:
             if local_matches:
                 resolved[pattern] = [str(path) for path in local_matches]
@@ -179,7 +188,7 @@ def download_bronze_files(spark):
                         if status.isFile() and status.getPath().getName().endswith(".json"):
                             bronze_files.append(status)
             except Exception as exc:
-                LOGGER.warning("Cannot enumerate Bronze via Hadoop; using mounted local files where available: %s", exc)
+                LOGGER.warning("Cannot enumerate Azure Bronze; falling back to local raw files: %s", exc)
                 bronze_files = []
         candidates = [
             status for status in bronze_files
@@ -215,23 +224,22 @@ def _read_latest_partition_records(spark, paths, id_column):
             .filter((F.col(id_column).isNull()) | (F.col("_partition_rank") == 1))
             .drop("_partition_date", "_partition_rank", "_source_path"))
 
-def get_spark():
-    """Start Spark with Hadoop ABFS support and credentials from the environment."""
-    account = os.getenv("AZURE_STORAGE_ACCOUNT_NAME", "reelscopedatalake2026").strip()
+def get_spark(local_only=False):
+    """Start Spark locally by default; configure ABFS only for remote fallback."""
+    account = os.getenv("AZURE_STORAGE_ACCOUNT_NAME", "").strip()
     account_key = os.getenv("AZURE_STORAGE_ACCOUNT_KEY", "").strip()
-    if not account_key:
-        raise ValueError("AZURE_STORAGE_ACCOUNT_KEY is required for ADLS Gen2 access")
-    account_host = f"{account}.dfs.core.windows.net"
-    # Spark's spark.hadoop.* prefix maps this to Hadoop's
-    # fs.azure.account.key.<account>.dfs.core.windows.net property.
-    return (SparkSession.builder
-            .appName("ReelScope_Silver_Transform")
-            .master(os.getenv("SPARK_MASTER_URL", "local[*]").strip())
-            .config("spark.driver.memory", "4g")
-            .config("spark.sql.timestampType", "TIMESTAMP_NTZ")
-            .config("spark.hadoop.fs.azure.account.key." + account_host, account_key)
-            .config("spark.hadoop.fs.azure.account.auth.type." + account_host, "SharedKey")
-            .getOrCreate())
+    master = "local[*]" if local_only else os.getenv("SPARK_MASTER_URL", "local[*]").strip()
+    builder = (SparkSession.builder
+               .appName("ReelScope_Silver_Transform")
+               .master(master)
+               .config("spark.driver.memory", "4g")
+               .config("spark.sql.timestampType", "TIMESTAMP_NTZ"))
+    if account and account_key and not local_only:
+        account_host = f"{account}.dfs.core.windows.net"
+        builder = (builder
+                   .config("spark.hadoop.fs.azure.account.key." + account_host, account_key)
+                   .config("spark.hadoop.fs.azure.account.auth.type." + account_host, "SharedKey"))
+    return builder.getOrCreate()
 
 def clean_tmdb(tmdb):
     """One row per movie: valid imdb_id, no duplicates, 0 -> null, real date type."""
@@ -489,28 +497,36 @@ def check_integrity(tables):
         raise ValueError("Integrity check failed")
 
 
-def write_silver(tables, upload=True):
-    """Write each transformed table as Parquet to the ADLS Gen2 Silver layer."""
-    account = os.getenv("AZURE_STORAGE_ACCOUNT_NAME", "reelscopedatalake2026").strip()
-    if not account:
-        raise ValueError("AZURE_STORAGE_ACCOUNT_NAME must be configured for Silver output")
-    prefix = os.getenv("SILVER_OUTPUT_PREFIX", "").strip().strip("/")
-    output_root = f"{prefix}/" if prefix else ""
+def write_silver(tables, run_date=None):
+    """Write local single-file Parquet tables and an optional dated snapshot.
+
+    Arrow output avoids Hadoop's Windows-only ``winutils.exe`` requirement and
+    produces dashboard-ready files directly. The Silver dataset is small enough
+    for these validated tables to be collected to the driver for local export.
+    """
+    output_roots = [PROCESSED_DIR]
+    if run_date:
+        output_roots.append(PROCESSED_DIR / run_date)
     for name, df in tables.items():
-        if upload:
-            destination = f"abfss://silver@{account}.dfs.core.windows.net/{output_root}{name}"
-            df.write.mode("overwrite").parquet(destination)
-            LOGGER.info("Wrote Silver table %s to %s", name, destination, extra={"event": "silver_table_written"})
+        arrow_table = pa.Table.from_batches(df._collect_as_arrow())
+        for output_root in output_roots:
+            output_root.mkdir(parents=True, exist_ok=True)
+            destination = output_root / f"{name}.parquet"
+            temporary = output_root / f"{name}.parquet.tmp"
+            pq.write_table(arrow_table, temporary)
+            temporary.replace(destination)
+            LOGGER.info("Wrote Silver table %s to %s", name, destination,
+                        extra={"event": "silver_table_written", "table": name})
 
 
 
-def run_spark_transformation():
-    """Main entry point for the Silver transformation."""
-    spark = get_spark()
+def run_spark_transformation(run_date=None, local_only=False):
+    """Run Silver from local partitions, optionally creating a dated output."""
+    spark = get_spark(local_only=local_only)
     movies = None
 
     try:
-        resolved_inputs = download_bronze_files(spark)
+        resolved_inputs = download_bronze_files(spark, local_only=local_only)
         # Read raw source files
         tmdb_raw = _read_latest_partition_records(spark, resolved_inputs["tmdb_detailed_movies_*.json"], "id")
         omdb_raw = _read_latest_partition_records(spark, resolved_inputs["omdb_movies_*.json"], "imdbID")
@@ -589,11 +605,16 @@ def run_spark_transformation():
 
         quality["integrity_assertions"] = "passed"
         PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-        (PROCESSED_DIR / "silver_quality_report.json").write_text(json.dumps(quality, indent=2), encoding="utf-8")
+        report = json.dumps(quality, indent=2)
+        (PROCESSED_DIR / "silver_quality_report.json").write_text(report, encoding="utf-8")
+        if run_date:
+            snapshot_dir = PROCESSED_DIR / run_date
+            snapshot_dir.mkdir(parents=True, exist_ok=True)
+            (snapshot_dir / "silver_quality_report.json").write_text(report, encoding="utf-8")
         LOGGER.info("Silver quality report written", extra={"event": "silver_quality_report_written"})
 
-        # Save and upload Silver outputs
-        write_silver(tables)
+        # Persist latest and optional date-stamped Silver tables locally.
+        write_silver(tables, run_date=run_date)
 
         # Display a sample of the fact table
         fact.select(
@@ -620,5 +641,16 @@ def run_spark_transformation():
         print("Spark session stopped.")
 
 
+def main():
+    parser = argparse.ArgumentParser(description="Build local ReelScope Silver Parquet tables")
+    parser.add_argument("--local-only", action="store_true",
+                        help="Do not configure or attempt Azure Bronze access")
+    parser.add_argument("--run-date", help="Also write a snapshot under data/processed/YYYY-MM-DD")
+    args = parser.parse_args()
+    if args.run_date and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", args.run_date):
+        parser.error("--run-date must use YYYY-MM-DD format")
+    run_spark_transformation(run_date=args.run_date, local_only=args.local_only)
+
+
 if __name__ == "__main__":
-    run_spark_transformation()
+    main()

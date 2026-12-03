@@ -1,0 +1,481 @@
+"""Stage local Silver Parquet tables and incrementally merge them into SQL Server.
+
+Run with ``python src/load/load_to_sqlserver.py`` after preparing the local
+Silver Parquet files. The loader creates the configured database/schema, stages
+each table in dependency order, performs keyed upserts, and writes per-table
+audit records. Importing this module does not connect to SQL Server.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+import uuid
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import pyarrow.parquet as pq
+from dotenv import load_dotenv
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PARQUET_DIR = PROJECT_ROOT / "data" / "processed"
+SCHEMA_PATH = PROJECT_ROOT / "sql" / "create_dwh_schema.sql"
+load_dotenv(PROJECT_ROOT / ".env", override=False)
+
+
+# Column order is the local Silver Parquet contract and matches the DDL.
+TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
+    "dim_date": ("date_key", "full_date", "year", "quarter", "month", "month_name", "decade"),
+    "dim_distributor": ("distributor_key", "distributor_name"),
+    "dim_genre": ("genre_id", "genre_name"),
+    "dim_production_company": ("company_id", "company_name", "origin_country"),
+    "dim_person": ("person_id", "person_name", "gender", "known_for_department", "popularity"),
+    "fact_movies": (
+        "imdb_id", "tmdb_id", "release_date_key", "distributor_key", "title", "original_language",
+        "mpaa_rating", "awards_summary", "poster_url", "budget", "domestic_revenue",
+        "international_revenue", "worldwide_revenue", "opening_weekend", "oscar_wins", "total_wins",
+        "nominations_count", "has_oscar_win", "budget_tier", "domestic_share_pct",
+        "international_share_pct", "consensus_rating", "etl_loaded_at", "profit", "roi_percentage",
+        "runtime_minutes", "tmdb_rating", "tmdb_votes", "imdb_rating", "imdb_votes", "metascore",
+        "rotten_tomatoes_score", "popularity",
+    ),
+    "bridge_movie_genre": ("imdb_id", "genre_id"),
+    "bridge_movie_company": ("imdb_id", "company_id"),
+    "bridge_movie_cast_crew": ("imdb_id", "person_id", "role", "character_name", "billing_order"),
+}
+TABLE_KEYS: dict[str, tuple[str, ...]] = {
+    "dim_date": ("date_key",),
+    "dim_distributor": ("distributor_key",),
+    "dim_genre": ("genre_id",),
+    "dim_production_company": ("company_id",),
+    "dim_person": ("person_id",),
+    "fact_movies": ("imdb_id",),
+    "bridge_movie_genre": ("imdb_id", "genre_id"),
+    "bridge_movie_company": ("imdb_id", "company_id"),
+    "bridge_movie_cast_crew": ("imdb_id", "person_id", "role"),
+}
+LOAD_ORDER = (
+    "dim_date", "dim_distributor", "dim_genre", "dim_production_company", "dim_person",
+    "fact_movies", "bridge_movie_genre", "bridge_movie_company", "bridge_movie_cast_crew",
+)
+
+
+def _detect_driver() -> str:
+    """Prefer ODBC Driver 18, then 17, and fail clearly if neither is installed."""
+    import pyodbc
+
+    available = set(pyodbc.drivers())
+    for candidate in ("ODBC Driver 18 for SQL Server", "ODBC Driver 17 for SQL Server"):
+        if candidate in available:
+            return candidate
+    raise RuntimeError(
+        "Neither ODBC Driver 18 nor ODBC Driver 17 for SQL Server is installed. "
+        f"Detected drivers: {sorted(available)}"
+    )
+
+
+def _connection_settings() -> tuple[str, str, str, bool, str | None, str | None]:
+    host = os.getenv("SQLSERVER_HOST", "Youssef\\SQLEXPRESS").strip()
+    database = os.getenv("SQLSERVER_DATABASE", "ReelScope_DW").strip()
+    driver_setting = os.getenv("SQLSERVER_ODBC_DRIVER", "auto").strip()
+    if not host or not database:
+        raise ValueError("SQLSERVER_HOST and SQLSERVER_DATABASE must be set")
+    driver = _detect_driver() if driver_setting.casefold() in {"", "auto"} else driver_setting
+    trusted = os.getenv("SQLSERVER_TRUSTED_CONNECTION", "true").strip().casefold()
+    if trusted not in {"true", "false", "1", "0", "yes", "no", "on", "off"}:
+        raise ValueError("SQLSERVER_TRUSTED_CONNECTION must be a boolean")
+    trusted_connection = trusted in {"true", "1", "yes", "on"}
+    user = os.getenv("SQLSERVER_USER", "").strip() or os.getenv("DB_USER", "").strip() or None
+    password = os.getenv("SQLSERVER_PASSWORD") or os.getenv("DB_PASSWORD") or None
+    if bool(user) != bool(password):
+        raise ValueError("Set both SQLSERVER_USER/SQLSERVER_PASSWORD or neither")
+    if trusted_connection and user:
+        raise ValueError("Choose Trusted Connection or SQL Server username/password, not both")
+    if not trusted_connection and not user:
+        raise ValueError(
+            "SQL authentication requires SQLSERVER_USER and SQLSERVER_PASSWORD "
+            "(or legacy DB_USER and DB_PASSWORD)"
+        )
+    return host, database, driver, trusted_connection, user, password
+
+
+def _odbc_brace(value: str) -> str:
+    """Brace an ODBC value so semicolons and closing braces remain literal."""
+    return "{" + value.replace("}", "}}") + "}"
+
+
+def _connection_string(
+    host: str,
+    database: str,
+    driver: str,
+    trusted_connection: bool,
+    user: str | None,
+    password: str | None,
+) -> str:
+    parts = [
+        f"DRIVER={{{driver}}}",
+        f"SERVER={_odbc_brace(host)}",
+        f"DATABASE={_odbc_brace(database)}",
+        "Encrypt=yes",
+        "TrustServerCertificate=yes",
+    ]
+    if trusted_connection:
+        parts.append("Trusted_Connection=yes")
+    else:
+        parts.extend((f"UID={_odbc_brace(user or '')}", f"PWD={_odbc_brace(password or '')}"))
+    return ";".join(parts) + ";"
+
+
+def _split_sql_batches(script: str) -> list[str]:
+    """Split SQL Server script batches on standalone GO lines."""
+    return [batch.strip() for batch in re.split(r"(?im)^\s*GO\s*(?:--.*)?$", script) if batch.strip()]
+
+
+def ensure_database_and_schema(
+    host: str,
+    database: str,
+    driver: str,
+    trusted_connection: bool,
+    user: str | None,
+    password: str | None,
+) -> None:
+    """Create database and all idempotent schema objects from the checked-in DDL."""
+    import pyodbc
+
+    if not SCHEMA_PATH.is_file():
+        raise FileNotFoundError(f"Warehouse DDL is missing: {SCHEMA_PATH}")
+    script = SCHEMA_PATH.read_text(encoding="utf-8-sig")
+    master_connection = _connection_string(
+        host, "master", driver, trusted_connection, user, password
+    )
+    with pyodbc.connect(master_connection, autocommit=True) as connection:
+        cursor = connection.cursor()
+        for batch in _split_sql_batches(script):
+            cursor.execute(batch)
+
+
+def _to_db_value(value):
+    """Normalize Arrow/Python values into SQL Server-friendly staging strings."""
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    if isinstance(value, float) and (
+        value != value or value in (float("inf"), float("-inf"))
+    ):
+        return None
+    if isinstance(value, Decimal) and not value.is_finite():
+        return None
+    item = getattr(value, "item", None)
+    if callable(item):
+        try:
+            value = item()
+        except (ValueError, TypeError):
+            pass
+    # pandas.NaT and equivalent timestamp sentinels are self-unequal.
+    try:
+        if value != value:
+            return None
+    except (TypeError, ValueError):
+        pass
+
+    # Normalize scalar wrappers before type-specific handling (e.g. numpy.bool_).
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value.strftime("%Y-%m-%d %H:%M:%S.%f")
+    if isinstance(value, date):
+        return value.strftime("%Y-%m-%d")
+    if isinstance(value, float):
+        # Decimal(str(...)) expands exponent notation without adding float noise.
+        return format(Decimal(str(value)), "f")
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    return value
+
+
+def _load_parquet(table_name: str) -> tuple[list[str], list[tuple], int]:
+    path = PARQUET_DIR / f"{table_name}.parquet"
+    if not path.is_file():
+        raise FileNotFoundError(f"Local Silver Parquet file not found: {path}")
+    arrow_table = pq.read_table(path).combine_chunks()
+    columns = list(arrow_table.column_names)
+    expected = list(TABLE_COLUMNS[table_name])
+    if columns != expected:
+        raise ValueError(
+            f"Unexpected Parquet schema for {table_name}: expected {expected}, got {columns}"
+        )
+    rows = [
+        tuple(_to_db_value(record[column]) for column in columns)
+        for record in arrow_table.to_pylist()
+    ]
+    return columns, rows, len(rows)
+
+
+def _gold_target_types(table_name: str, columns: list[str]) -> dict[str, str]:
+    """Read the typed Gold column contract for a table from the checked-in DDL."""
+    script = SCHEMA_PATH.read_text(encoding="utf-8-sig")
+    table_match = re.search(
+        rf"CREATE\s+TABLE\s+dbo\.{re.escape(table_name)}\s*\((.*?)\);",
+        script,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not table_match:
+        raise ValueError(f"Gold table definition not found for dbo.{table_name}")
+
+    type_pattern = (
+        r"(DATETIME2\s*\(\s*\d+\s*\)|DECIMAL\s*\(\s*\d+\s*,\s*\d+\s*\)|"
+        r"NVARCHAR\s*\(\s*\d+\s*\)|BIGINT|FLOAT|BIT|DATE)(?=\s|,)"
+    )
+    body = table_match.group(1)
+    target_types: dict[str, str] = {}
+    for column in columns:
+        column_pattern = (
+            rf"(?:\[{re.escape(column)}\]|(?<![A-Za-z0-9_]){re.escape(column)}(?![A-Za-z0-9_]))"
+            rf"\s+{type_pattern}"
+        )
+        match = re.search(column_pattern, body, re.IGNORECASE)
+        if not match:
+            raise ValueError(
+                f"Gold target type not found for dbo.{table_name}.{column} in {SCHEMA_PATH}"
+            )
+        target_types[column] = re.sub(r"\s+", "", match.group(1)).upper()
+    return target_types
+
+
+def _merge_sql(table_name: str, columns: list[str]) -> str:
+    keys = TABLE_KEYS[table_name]
+    nonkeys = [column for column in columns if column not in keys]
+    target_types = _gold_target_types(table_name, columns)
+
+    def cast_source(column: str) -> str:
+        return f"TRY_CAST(source.[{column}] AS {target_types[column]})"
+
+    join_predicate = " AND ".join(
+        f"target.[{key}] = {cast_source(key)}" for key in keys
+    )
+    matched_clause = ""
+    if nonkeys:
+        difference = " OR ".join(
+            f"EXISTS (SELECT {cast_source(column)} EXCEPT SELECT target.[{column}])"
+            for column in nonkeys
+        )
+        update_set = ",\n        ".join(
+            [f"target.[{column}] = {cast_source(column)}" for column in nonkeys]
+            + ["target.[dw_updated_at] = SYSUTCDATETIME()"]
+        )
+        matched_clause = f"WHEN MATCHED AND ({difference}) THEN\n    UPDATE SET {update_set}\n"
+    insert_columns = ", ".join(f"[{column}]" for column in columns)
+    insert_values = ", ".join(cast_source(column) for column in columns)
+    target = f"dbo.[{table_name}]"
+    staging = f"stg.[{table_name}]"
+    return f"""
+DECLARE @merge_actions TABLE ([action] NVARCHAR(10) NOT NULL);
+MERGE {target} WITH (HOLDLOCK) AS target
+USING {staging} AS source
+ON {join_predicate}
+{matched_clause}WHEN NOT MATCHED BY TARGET THEN
+    INSERT ({insert_columns}, [dw_created_at], [dw_updated_at])
+    VALUES ({insert_values}, SYSUTCDATETIME(), SYSUTCDATETIME())
+OUTPUT $action INTO @merge_actions ([action]);
+SELECT COALESCE(SUM(CASE WHEN [action] = N'INSERT' THEN 1 ELSE 0 END), 0) AS rows_inserted,
+       COALESCE(SUM(CASE WHEN [action] = N'UPDATE' THEN 1 ELSE 0 END), 0) AS rows_updated
+FROM @merge_actions;
+"""
+
+
+def _read_merge_counts(cursor) -> tuple[int, int]:
+    while cursor.description is None:
+        if not cursor.nextset():
+            raise RuntimeError("SQL MERGE did not return insert/update counts")
+    row = cursor.fetchone()
+    return int(row[0]), int(row[1])
+
+
+def _audit(cursor, run_id: str, table_name: str, rows_staged: int,
+           rows_inserted: int, rows_updated: int, status: str) -> None:
+    cursor.execute(
+        "INSERT dbo.etl_load_audit "
+        "(run_id, run_timestamp, table_name, rows_staged, rows_inserted, rows_updated, status) "
+        "VALUES (CONVERT(uniqueidentifier, ?), SYSUTCDATETIME(), ?, ?, ?, ?, ?)",
+        run_id, table_name, rows_staged, rows_inserted, rows_updated, status,
+    )
+
+
+def _process_table(connection, run_id: str, table_name: str) -> dict[str, int | str]:
+    columns, rows, rows_staged = _load_parquet(table_name)
+    cursor = connection.cursor()
+    placeholders = ", ".join("?" for _ in columns)
+    col_sql = ", ".join(f"[{column}]" for column in columns)
+    stage = f"stg.[{table_name}]"
+    try:
+        cursor.execute(f"TRUNCATE TABLE {stage}")
+        if rows:
+            cursor.fast_executemany = True
+            cursor.executemany(
+                f"INSERT INTO {stage} ({col_sql}) VALUES ({placeholders})",
+                rows,
+            )
+        cursor.execute(_merge_sql(table_name, columns))
+        rows_inserted, rows_updated = _read_merge_counts(cursor)
+        _audit(cursor, run_id, table_name, rows_staged, rows_inserted, rows_updated, "SUCCEEDED")
+        cursor.execute(f"SELECT COUNT_BIG(*) FROM dbo.[{table_name}]")
+        dw_rows = int(cursor.fetchone()[0])
+        connection.commit()
+        return {
+            "table": table_name, "staged": rows_staged, "inserted": rows_inserted,
+            "updated": rows_updated, "dw_rows": dw_rows,
+        }
+    except Exception:
+        connection.rollback()
+        try:
+            failure_cursor = connection.cursor()
+            _audit(failure_cursor, run_id, table_name, rows_staged, 0, 0, "FAILED")
+            connection.commit()
+        except Exception:
+            connection.rollback()
+        raise
+
+
+def _print_summary(results: list[dict[str, int | str]]) -> None:
+    headings = ("Table", "Staged", "Inserted", "Updated", "DW Row Count")
+    rows = [tuple(str(result[key]) for key in ("table", "staged", "inserted", "updated", "dw_rows")) for result in results]
+    widths = [max(len(headings[i]), *(len(row[i]) for row in rows)) for i in range(len(headings))]
+    border = "+-" + "-+-".join("-" * width for width in widths) + "-+"
+
+    def format_row(values):
+        return "| " + " | ".join(value.ljust(widths[i]) for i, value in enumerate(values)) + " |"
+
+    print(border)
+    print(format_row(headings))
+    print(border)
+    for row in rows:
+        print(format_row(row))
+    print(border)
+
+
+def run_local_silver_to_sqlserver() -> list[dict[str, int | str]]:
+    """Ensure the warehouse, then stage and merge all local Silver tables."""
+    import pyodbc
+
+    host, database, driver, trusted, user, password = _connection_settings()
+    ensure_database_and_schema(host, database, driver, trusted, user, password)
+    connection_string = _connection_string(
+        host, database, driver, trusted, user, password
+    )
+    run_id = str(uuid.uuid4())
+    print(f"SQL Server target: {database} on {host} ({driver})")
+    results = []
+    with pyodbc.connect(connection_string, autocommit=False) as connection:
+        for table_name in LOAD_ORDER:
+            result = _process_table(connection, run_id, table_name)
+            results.append(result)
+            print(
+                f"Loaded {table_name}: staged={result['staged']}, "
+                f"inserted={result['inserted']}, updated={result['updated']}, "
+                f"dw_rows={result['dw_rows']}"
+            )
+    _print_summary(results)
+    return results
+
+
+def verify_gold_warehouse() -> dict[str, int]:
+    """Check the latest nine-table audit run, fact presence, and FK integrity."""
+    import pyodbc
+
+    host, database, driver, trusted, user, password = _connection_settings()
+    connection_string = _connection_string(
+        host, database, driver, trusted, user, password
+    )
+    expected_tables = set(LOAD_ORDER)
+    with pyodbc.connect(connection_string, autocommit=True) as connection:
+        cursor = connection.cursor()
+        cursor.execute(
+            "SELECT TOP (1) run_id FROM dbo.etl_load_audit "
+            "GROUP BY run_id ORDER BY MAX(audit_id) DESC"
+        )
+        latest = cursor.fetchone()
+        if latest is None:
+            raise RuntimeError("No SQL Server Gold load audit run was found")
+        run_id = str(latest[0])
+        cursor.execute(
+            "SELECT table_name, status FROM dbo.etl_load_audit "
+            "WHERE run_id = ? ORDER BY audit_id",
+            run_id,
+        )
+        audit_rows = cursor.fetchall()
+        successful_tables = {row[0] for row in audit_rows if row[1] == "SUCCEEDED"}
+        if len(audit_rows) != len(expected_tables) or successful_tables != expected_tables:
+            raise RuntimeError(
+                "Latest Gold audit run is incomplete or contains failures: "
+                f"run_id={run_id}, successful={sorted(successful_tables)}"
+            )
+
+        counts: dict[str, int] = {}
+        for table_name in LOAD_ORDER:
+            cursor.execute(f"SELECT COUNT_BIG(*) FROM dbo.[{table_name}]")
+            counts[table_name] = int(cursor.fetchone()[0])
+        if counts["fact_movies"] == 0:
+            raise RuntimeError("Gold data quality failed: dbo.fact_movies is empty")
+
+        integrity_queries = {
+            "fact_date_orphans": (
+                "SELECT COUNT_BIG(*) FROM dbo.fact_movies f LEFT JOIN dbo.dim_date d "
+                "ON d.date_key=f.release_date_key "
+                "WHERE f.release_date_key IS NOT NULL AND d.date_key IS NULL"
+            ),
+            "fact_distributor_orphans": (
+                "SELECT COUNT_BIG(*) FROM dbo.fact_movies f LEFT JOIN dbo.dim_distributor d "
+                "ON d.distributor_key=f.distributor_key "
+                "WHERE f.distributor_key IS NOT NULL AND d.distributor_key IS NULL"
+            ),
+            "genre_bridge_orphans": (
+                "SELECT COUNT_BIG(*) FROM dbo.bridge_movie_genre b "
+                "LEFT JOIN dbo.fact_movies f ON f.imdb_id=b.imdb_id "
+                "LEFT JOIN dbo.dim_genre d ON d.genre_id=b.genre_id "
+                "WHERE f.imdb_id IS NULL OR d.genre_id IS NULL"
+            ),
+            "company_bridge_orphans": (
+                "SELECT COUNT_BIG(*) FROM dbo.bridge_movie_company b "
+                "LEFT JOIN dbo.fact_movies f ON f.imdb_id=b.imdb_id "
+                "LEFT JOIN dbo.dim_production_company d ON d.company_id=b.company_id "
+                "WHERE f.imdb_id IS NULL OR d.company_id IS NULL"
+            ),
+            "cast_crew_bridge_orphans": (
+                "SELECT COUNT_BIG(*) FROM dbo.bridge_movie_cast_crew b "
+                "LEFT JOIN dbo.fact_movies f ON f.imdb_id=b.imdb_id "
+                "LEFT JOIN dbo.dim_person d ON d.person_id=b.person_id "
+                "WHERE f.imdb_id IS NULL OR d.person_id IS NULL"
+            ),
+        }
+        failures = {}
+        for check_name, query in integrity_queries.items():
+            cursor.execute(query)
+            failures[check_name] = int(cursor.fetchone()[0])
+        if any(failures.values()):
+            raise RuntimeError(f"Gold referential-integrity checks failed: {failures}")
+
+    print(
+        f"Gold DQ/audit passed for run {run_id}: "
+        f"fact_movies={counts['fact_movies']}, tables={len(counts)}, "
+        f"orphan_rows={sum(failures.values())}"
+    )
+    return counts
+
+
+def main() -> int:
+    try:
+        run_local_silver_to_sqlserver()
+    except Exception as exc:
+        print(f"SQL Server load failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

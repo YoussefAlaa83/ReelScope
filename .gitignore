@@ -29,3 +29,6 @@ logs/
 
 data/checkpoints/
 data/checkpoints/
+
+# Power BI / Streamlit snapshot exports are intended to be versioned.
+!powerbi/data/*.parquet

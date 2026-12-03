@@ -1,4 +1,4 @@
-"""Airflow orchestration for ReelScope Bronze -> Silver -> Gold ETL."""
+"""Airflow orchestration for local Silver -> SQL Server Gold ETL."""
 
 from __future__ import annotations
 
@@ -8,13 +8,12 @@ from datetime import datetime, timedelta
 from airflow import DAG
 from airflow.operators.bash import BashOperator
 from airflow.operators.python import PythonOperator
-from airflow.providers.databricks.operators.databricks import DatabricksRunNowOperator
 
 
-def _validate_pipeline_environment() -> int:
-    """Validate extraction secrets and return the configured Databricks job ID."""
+def _validate_pipeline_environment() -> None:
+    """Validate source credentials and SQL Server settings before extraction."""
     missing = []
-    for name in ("AZURE_STORAGE_CONNECTION_STRING", "TMDB_API_KEY"):
+    for name in ("TMDB_API_KEY",):
         if not os.environ.get(name, "").strip():
             missing.append(name)
 
@@ -28,35 +27,22 @@ def _validate_pipeline_environment() -> int:
 
     if missing:
         raise ValueError(
-            "Missing required extraction environment variable(s): "
+            "Missing required pipeline environment variable(s): "
             + ", ".join(missing)
         )
 
-    raw_job_id = os.environ.get("DATABRICKS_GOLD_JOB_ID", "").strip()
-    if not raw_job_id:
-        raise ValueError("DATABRICKS_GOLD_JOB_ID is required to run the Gold CDC job")
-    try:
-        job_id = int(raw_job_id)
-    except ValueError as exc:
-        raise ValueError(
-            f"DATABRICKS_GOLD_JOB_ID must be numeric; received {raw_job_id!r}"
-        ) from exc
-    if job_id <= 0:
-        raise ValueError("DATABRICKS_GOLD_JOB_ID must be a positive integer")
-    return job_id
+    # Import at task runtime, not DAG parse time; this checks pyodbc and driver
+    # availability without opening a database connection.
+    from src.load.load_to_sqlserver import _connection_settings
+
+    _connection_settings()
 
 
-def _job_id_for_operator() -> int:
-    """Resolve the job ID at parse time without making missing config break DAG parsing.
+def _verify_sqlserver_gold() -> dict[str, int]:
+    """Run post-load audit and foreign-key integrity checks in SQL Server."""
+    from src.load.load_to_sqlserver import verify_gold_warehouse
 
-    The preflight task reports a clear error and blocks downstream tasks when
-    this placeholder is used because the environment value is absent or invalid.
-    """
-    raw_job_id = os.environ.get("DATABRICKS_GOLD_JOB_ID", "").strip()
-    try:
-        return int(raw_job_id) if raw_job_id else 0
-    except ValueError:
-        return 0
+    return verify_gold_warehouse()
 
 
 default_args = {
@@ -72,7 +58,7 @@ with DAG(
     dag_id="reelscope_end_to_end_etl",
     description=(
         "End-to-end ReelScope ETL pipeline: Extract (TMDb, OMDb, BOM) -> "
-        "Docker Spark Silver -> Databricks Gold CDC"
+        "local Spark Silver Parquet -> SQL Server Gold -> data-quality/audit checks"
     ),
     default_args=default_args,
     start_date=datetime(2026, 12, 1, 8, 0),
@@ -126,12 +112,27 @@ with DAG(
         cwd="/opt/airflow",
     )
 
-    load_to_gold = DatabricksRunNowOperator(
-        task_id="load_to_gold",
-        databricks_conn_id="databricks_default",
-        job_id=_job_id_for_operator(),
-        wait_for_termination=True,
-        polling_period_seconds=20,
+    load_sqlserver = BashOperator(
+        task_id="load_sqlserver_gold",
+        bash_command="python /opt/airflow/src/load/load_to_sqlserver.py",
+        cwd="/opt/airflow",
+        env=extract_env,
+        append_env=True,
+        execution_timeout=timedelta(hours=2),
     )
 
-    preflight >> extract_tmdb >> extract_omdb >> extract_bom >> transform_silver >> load_to_gold
+    data_quality_audit = PythonOperator(
+        task_id="data_quality_audit",
+        python_callable=_verify_sqlserver_gold,
+        execution_timeout=timedelta(minutes=30),
+    )
+
+    (
+        preflight
+        >> extract_tmdb
+        >> extract_omdb
+        >> extract_bom
+        >> transform_silver
+        >> load_sqlserver
+        >> data_quality_audit
+    )

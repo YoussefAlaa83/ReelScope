@@ -18,7 +18,7 @@ from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = PROJECT_ROOT / ".env"
-load_dotenv(ENV_FILE, override=True)
+load_dotenv(ENV_FILE, override=False)
 
 # Extractor settings are parsed once here so every entry point uses the same values.
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
@@ -123,11 +123,32 @@ def _boolean(name: str, default: bool = False) -> bool:
     raise ValueError(f"{name} must be a boolean (true/false, 1/0, yes/no, on/off)")
 
 
+def _boolean_value(name: str, value: str) -> bool:
+    """Parse a boolean setting value supplied by a preferred or legacy name."""
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be a boolean (true/false, 1/0, yes/no, on/off)")
+
+
+def _setting_with_fallback(primary: str, legacy: str, default: str) -> str:
+    """Read a nonempty current setting, fall back to its legacy name, then default."""
+    for name in (primary, legacy):
+        value = os.getenv(name, "").strip()
+        if value:
+            return value
+    return default
+
+
 def load_settings() -> Settings:
     """Load and validate API and SQL Server settings from environment variables.
 
-    SQL authentication is selected when both ``DB_USER`` and ``DB_PASSWORD``
-    are supplied. Otherwise set ``DB_TRUSTED_CONNECTION=true`` for Windows auth.
+    SQL authentication is selected when both SQLSERVER_USER and
+    SQLSERVER_PASSWORD (or legacy DB_USER and DB_PASSWORD) are
+    supplied. SQLSERVER_* settings take precedence over legacy DB_* names;
+    Windows Trusted Connection defaults on without a complete credential pair.
     """
     tmdb_api_key = _required("TMDB_API_KEY")
     if tmdb_api_key.lower().startswith(("your_", "replace_with_")):
@@ -139,22 +160,48 @@ def load_settings() -> Settings:
     if any(key.lower().startswith(("your_", "replace_with_")) for key in omdb_api_keys):
         raise ValueError("OMDB_API_KEYS contains an example placeholder")
 
-    db_user = os.getenv("DB_USER", "").strip() or None
-    db_password = os.getenv("DB_PASSWORD", "") or None
-    trusted = _boolean("DB_TRUSTED_CONNECTION", default=not (db_user and db_password))
+    db_user = (
+        os.getenv("SQLSERVER_USER", "").strip()
+        or os.getenv("DB_USER", "").strip()
+        or None
+    )
+    db_password = (
+        os.getenv("SQLSERVER_PASSWORD")
+        or os.getenv("DB_PASSWORD")
+        or None
+    )
+    trusted_setting = _setting_with_fallback(
+        "SQLSERVER_TRUSTED_CONNECTION",
+        "DB_TRUSTED_CONNECTION",
+        "true" if not (db_user and db_password) else "false",
+    )
+    trusted_name = (
+        "SQLSERVER_TRUSTED_CONNECTION"
+        if os.getenv("SQLSERVER_TRUSTED_CONNECTION", "").strip()
+        else "DB_TRUSTED_CONNECTION"
+    )
+    trusted = _boolean_value(trusted_name, trusted_setting)
     if bool(db_user) != bool(db_password):
-        raise ValueError("Set both DB_USER and DB_PASSWORD, or neither")
+        raise ValueError(
+            "Set both SQLSERVER_USER/SQLSERVER_PASSWORD "
+            "(or DB_USER/DB_PASSWORD), or neither"
+        )
     if trusted and db_user:
-        raise ValueError("Choose either DB_TRUSTED_CONNECTION or DB_USER/DB_PASSWORD, not both")
+        raise ValueError(
+            "Choose Trusted Connection or SQLSERVER_USER/SQLSERVER_PASSWORD, not both"
+        )
     if not trusted and not db_user:
-        raise ValueError("SQL authentication requires DB_USER and DB_PASSWORD")
+        raise ValueError(
+            "SQL authentication requires SQLSERVER_USER and SQLSERVER_PASSWORD "
+            "(or legacy DB_USER and DB_PASSWORD)"
+        )
 
     return Settings(
         tmdb_api_key=tmdb_api_key,
         omdb_api_keys=omdb_api_keys,
-        db_server=_required("DB_SERVER"),
-        db_name=_required("DB_NAME"),
-        db_driver=_required("DB_DRIVER"),
+        db_server=_setting_with_fallback("SQLSERVER_HOST", "DB_SERVER", "Youssef\\SQLEXPRESS"),
+        db_name=_setting_with_fallback("SQLSERVER_DATABASE", "DB_NAME", "ReelScope_DW"),
+        db_driver=_setting_with_fallback("SQLSERVER_ODBC_DRIVER", "DB_DRIVER", "auto"),
         db_user=db_user,
         db_password=db_password,
         db_trusted_connection=trusted,
