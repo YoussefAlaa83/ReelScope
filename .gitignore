@@ -1,6 +1,6 @@
-.env
+﻿.env
 
-# الداتا الخام (عشان حجمها كبير ومبنرفعش داتا على GitHub)
+# Ø§Ù„Ø¯Ø§ØªØ§ Ø§Ù„Ø®Ø§Ù… (Ø¹Ø´Ø§Ù† Ø­Ø¬Ù…Ù‡Ø§ ÙƒØ¨ÙŠØ± ÙˆÙ…Ø¨Ù†Ø±ÙØ¹Ø´ Ø¯Ø§ØªØ§ Ø¹Ù„Ù‰ GitHub)
 data/raw/*
 !data/raw/.gitkeep
 
@@ -8,22 +8,22 @@ data/raw/*
 data/processed/*
 !data/processed/.gitkeep
 
-# ملفات قاعدة بيانات Airflow المحلية (لو شغلتها بره Docker)
+# Ù…Ù„ÙØ§Øª Ù‚Ø§Ø¹Ø¯Ø© Ø¨ÙŠØ§Ù†Ø§Øª Airflow Ø§Ù„Ù…Ø­Ù„ÙŠØ© (Ù„Ùˆ Ø´ØºÙ„ØªÙ‡Ø§ Ø¨Ø±Ù‡ Docker)
 airflow.db
 webserver_config.py
 
-# ملفات بايثون المؤقتة
+# Ù…Ù„ÙØ§Øª Ø¨Ø§ÙŠØ«ÙˆÙ† Ø§Ù„Ù…Ø¤Ù‚ØªØ©
 __pycache__/
 *.py[cod]
 venv/
 .venv/
 
-# ملفات الـ IDE
+# Ù…Ù„ÙØ§Øª Ø§Ù„Ù€ IDE
 .vscode/
 .idea/
 
 
-# ملفات سجلات Airflow
+# Ù…Ù„ÙØ§Øª Ø³Ø¬Ù„Ø§Øª Airflow
 logs/
 *.log
 
@@ -31,4 +31,3 @@ data/checkpoints/
 data/checkpoints/
 
 # Power BI / Streamlit snapshot exports are intended to be versioned.
-!powerbi/data/*.parquet
