@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import argparse
+from email.utils import parsedate_to_datetime
 import json
 import logging
 import os
+import re
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
@@ -32,6 +35,31 @@ LOGGER = logging.getLogger(__name__)
 CHECKPOINT_INTERVAL = 250
 MAX_WORKERS = 5
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+def _safe_request_error(error: Exception) -> str:
+    """Remove API credentials from request exception text before it reaches logs."""
+    return re.sub(
+        r"(?i)([?&](?:api_key|apikey)=)[^&\s'\"]+",
+        r"\1[REDACTED]",
+        str(error),
+    )
+
+
+def _retry_after_seconds(value: str | None, attempt: int) -> float:
+    """Parse Retry-After seconds/date and cap server-requested waits at 30s."""
+    if value:
+        try:
+            return min(30.0, max(0.0, float(value)))
+        except ValueError:
+            try:
+                retry_at = parsedate_to_datetime(value)
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+                return min(30.0, max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds()))
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return min(2**attempt, 8)
 
 
 class _RateLimiter:
@@ -72,14 +100,14 @@ def _get_json(url: str, params: dict, rate_limiter: _RateLimiter) -> dict:
             if response.status_code in RETRYABLE_STATUS:
                 if attempt == 3:
                     response.raise_for_status()
-                retry_after = response.headers.get("Retry-After")
-                delay = float(retry_after) if retry_after and retry_after.isdigit() else min(2**attempt, 8)
-                time.sleep(delay)
+                time.sleep(_retry_after_seconds(response.headers.get("Retry-After"), attempt))
                 continue
             response.raise_for_status()
             payload = response.json()
             if not isinstance(payload, dict):
                 raise ValueError("TMDb returned a non-object JSON response")
+            if payload.get("success") is False:
+                raise ValueError("TMDb returned an API error response")
             return payload
         except (requests.RequestException, ValueError) as exc:
             last_error = exc
@@ -92,12 +120,12 @@ def _get_json(url: str, params: dict, rate_limiter: _RateLimiter) -> dict:
 
 def _atomic_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     with temporary.open("w", encoding="utf-8", newline="\n") as handle:
         json.dump(payload, handle, ensure_ascii=False, indent=4)
         handle.flush()
         os.fsync(handle.fileno())
-    temporary.replace(path)
+    os.replace(temporary, path)
 
 
 def _load_payload(path: Path, key: str) -> list[dict]:
@@ -108,7 +136,7 @@ def _load_payload(path: Path, key: str) -> list[dict]:
         rows = payload.get(key, [])
         return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
     except (OSError, json.JSONDecodeError, AttributeError):
-        LOGGER.exception("Could not read TMDb resume file %s", path)
+        LOGGER.error("Could not read TMDb resume file %s", path)
         return []
 
 
@@ -144,7 +172,7 @@ def _read_local_candidates() -> set[str]:
 
 
 def process_tmdb_movies_pipeline(run_date: str | None = None, dry_run: bool = False) -> dict:
-    run_date = validate_run_date(run_date or date.today().isoformat())
+    run_date = validate_run_date(run_date or datetime.now(timezone.utc).date().isoformat())
     started = datetime.now(timezone.utc)
     state_ids = checkpointed_ids("tmdb")
     if dry_run:
@@ -205,9 +233,9 @@ def process_tmdb_movies_pipeline(run_date: str | None = None, dry_run: bool = Fa
                      "vote_count.gte": 200, "page": page},
                     rate_limiter,
                 )
-            except (requests.RequestException, ValueError):
+            except (requests.RequestException, ValueError) as exc:
                 discover_errors += 1
-                LOGGER.exception("TMDb discovery failed for sort=%s page=%s", sort_by, page)
+                LOGGER.error("TMDb discovery failed for sort=%s page=%s: %s", sort_by, page, _safe_request_error(exc))
                 break
             results = payload.get("results", [])
             if not results:
@@ -251,9 +279,9 @@ def process_tmdb_movies_pipeline(run_date: str | None = None, dry_run: bool = Fa
                 movie_by_id[str(movie_id)] = movie
                 completed_batch.append(str(movie_id))
                 fetched += 1
-            except (requests.RequestException, ValueError):
+            except (requests.RequestException, ValueError) as exc:
                 errors += 1
-                LOGGER.exception("TMDb detail request failed for movie_id=%s", movie_id)
+                LOGGER.error("TMDb detail request failed for movie_id=%s: %s", movie_id, _safe_request_error(exc))
             if len(completed_batch) >= CHECKPOINT_INTERVAL:
                 _save_batch(run_date, id_path, detail_path, ids, movie_by_id, completed_batch)
                 state_ids.update(completed_batch)

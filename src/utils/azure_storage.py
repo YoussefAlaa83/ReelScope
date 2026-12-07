@@ -7,12 +7,26 @@ When Azure credentials are absent, operations are safely skipped so local
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
 from src.utils.config import AZURE_CONTAINER_BRONZE, AZURE_STORAGE_CONNECTION_STRING
 
 LOGGER = logging.getLogger(__name__)
+_QUERY_PARAMETER = re.compile(r"([?&][^=&#\s]+)=([^&#\s]*)")
+_ACCOUNT_KEY = re.compile(r"(\bAccountKey\s*=\s*)[^;\s]+", re.IGNORECASE)
+_SHARED_ACCESS_SIGNATURE = re.compile(
+    r"(\bSharedAccessSignature\s*=\s*)[^;\s]+", re.IGNORECASE
+)
+
+
+def _sanitize_error(error: BaseException) -> str:
+    """Redact query parameters and storage credentials from SDK errors."""
+    message = str(error)
+    message = _QUERY_PARAMETER.sub(r"\1[REDACTED]", message)
+    message = _ACCOUNT_KEY.sub(r"\1[REDACTED]", message)
+    return _SHARED_ACCESS_SIGNATURE.sub(r"\1[REDACTED]", message)
 
 
 def _container_name(container: str | None) -> str:
@@ -30,8 +44,12 @@ def _service_client() -> Any | None:
         return None
     try:
         return BlobServiceClient.from_connection_string(AZURE_STORAGE_CONNECTION_STRING)
-    except Exception:
-        LOGGER.exception("Could not initialize Azure Blob Storage client", extra={"event": "azure_client_failed"})
+    except Exception as exc:
+        LOGGER.error(
+            "Could not initialize Azure Blob Storage client: %s",
+            _sanitize_error(exc),
+            extra={"event": "azure_client_failed"},
+        )
         return None
 
 
@@ -52,8 +70,13 @@ def upload_file_to_adls(local_path: str | Path, blob_name: str | None = None,
             client.upload_blob(file, overwrite=True)
         LOGGER.info("Uploaded %s to Azure container %s", target, _container_name(container), extra={"event": "azure_upload_completed"})
         return True
-    except Exception:
-        LOGGER.exception("Azure upload failed for %s", target, extra={"event": "azure_upload_failed"})
+    except Exception as exc:
+        LOGGER.error(
+            "Azure upload failed for %s: %s",
+            target,
+            _sanitize_error(exc),
+            extra={"event": "azure_upload_failed"},
+        )
         return False
 
 
@@ -69,8 +92,13 @@ def upload_bytes_to_adls(data: bytes, blob_name: str,
         client.upload_blob(data, overwrite=overwrite)
         LOGGER.info("Uploaded in-memory payload %s to Azure container %s", blob_name, _container_name(container), extra={"event": "azure_upload_completed"})
         return True
-    except Exception:
-        LOGGER.exception("Azure in-memory upload failed for %s", blob_name, extra={"event": "azure_upload_failed"})
+    except Exception as exc:
+        LOGGER.error(
+            "Azure in-memory upload failed for %s: %s",
+            blob_name,
+            _sanitize_error(exc),
+            extra={"event": "azure_upload_failed"},
+        )
         return False
 
 
@@ -88,8 +116,13 @@ def download_blob_to_local(blob_name: str, local_path: str | Path,
         path.write_bytes(payload)
         LOGGER.info("Downloaded Azure blob %s", blob_name, extra={"event": "azure_download_completed"})
         return True
-    except Exception:
-        LOGGER.exception("Azure download failed for %s", blob_name, extra={"event": "azure_download_failed"})
+    except Exception as exc:
+        LOGGER.error(
+            "Azure download failed for %s: %s",
+            blob_name,
+            _sanitize_error(exc),
+            extra={"event": "azure_download_failed"},
+        )
         return False
 
 
@@ -100,8 +133,13 @@ def blob_exists(blob_name: str, container: str | None = None) -> bool:
         return False
     try:
         return bool(service.get_blob_client(container=_container_name(container), blob=blob_name).exists())
-    except Exception:
-        LOGGER.exception("Could not check Azure blob %s", blob_name, extra={"event": "azure_exists_failed"})
+    except Exception as exc:
+        LOGGER.error(
+            "Could not check Azure blob %s: %s",
+            blob_name,
+            _sanitize_error(exc),
+            extra={"event": "azure_exists_failed"},
+        )
         return False
 
 
@@ -112,6 +150,11 @@ def list_blobs(prefix: str = "", container: str | None = None) -> list[Any]:
         return []
     try:
         return list(service.get_container_client(_container_name(container)).list_blobs(name_starts_with=prefix or None))
-    except Exception:
-        LOGGER.exception("Could not list Azure blobs with prefix %s", prefix, extra={"event": "azure_list_failed"})
+    except Exception as exc:
+        LOGGER.error(
+            "Could not list Azure blobs with prefix %s: %s",
+            prefix,
+            _sanitize_error(exc),
+            extra={"event": "azure_list_failed"},
+        )
         return []

@@ -7,10 +7,12 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +38,15 @@ OMDB_URL = "https://www.omdbapi.com/"
 CHECKPOINT_INTERVAL = 250
 DAILY_LIMIT_PER_KEY = 1000
 REQUEST_DELAY_SECONDS = 0.2
+
+
+def _safe_request_error(error: Exception) -> str:
+    """Remove API credentials from request exception text before it reaches logs."""
+    return re.sub(
+        r"(?i)([?&](?:api_key|apikey)=)[^&\s'\"]+",
+        r"\1[REDACTED]",
+        str(error),
+    )
 
 
 class _KeyPool:
@@ -118,12 +129,12 @@ def _session() -> requests.Session:
 
 def _atomic_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     with temporary.open("w", encoding="utf-8", newline="\n") as handle:
         json.dump(payload, handle, ensure_ascii=False, indent=4)
         handle.flush()
         os.fsync(handle.fileno())
-    temporary.replace(path)
+    os.replace(temporary, path)
 
 
 def _record_id(record: dict) -> str | None:
@@ -176,16 +187,18 @@ def _fetch_record(imdb_id: str, keys: _KeyPool, limiter: _RequestLimiter) -> tup
         limiter.wait()
         try:
             response = _session().get(OMDB_URL, params={"i": imdb_id, "apikey": key}, timeout=REQUEST_TIMEOUT)
-        except requests.RequestException:
+        except requests.RequestException as exc:
             transient_failures += 1
             if transient_failures >= 3:
-                LOGGER.exception("OMDb transient request error for imdb_id=%s", imdb_id)
+                LOGGER.error("OMDb transient request error for imdb_id=%s: %s", imdb_id, _safe_request_error(exc))
                 raise
             time.sleep(min(2**(transient_failures - 1), 4))
             continue
         if response.status_code in (401, 429):
             keys.exhaust(key_index, f"http_{response.status_code}")
             LOGGER.warning("OMDb key exhausted by HTTP %s; rotating", response.status_code)
+            if response.status_code == 429:
+                time.sleep(2)
             continue
         if response.status_code in (500, 502, 503, 504):
             transient_failures += 1
@@ -204,7 +217,7 @@ def _fetch_record(imdb_id: str, keys: _KeyPool, limiter: _RequestLimiter) -> tup
                 keys.exhaust(key_index, "daily_request_limit")
                 LOGGER.warning("OMDb key reached its request limit; rotating")
                 continue
-            if error == "Movie not found!":
+            if error.strip().casefold() == "movie not found!":
                 return "not_found", None
             raise ValueError(f"OMDb rejected imdb_id={imdb_id}: {error}")
         return "ok", record
@@ -228,7 +241,7 @@ def _save_outputs(
 
 
 def process_omdb_movies_pipeline(run_date: str | None = None, dry_run: bool = False) -> dict:
-    run_date = validate_run_date(run_date or date.today().isoformat())
+    run_date = validate_run_date(run_date or datetime.now(timezone.utc).date().isoformat())
     started = datetime.now(timezone.utc)
     state_ids = checkpointed_ids("omdb")
     tmdb_rows, tmdb_files = _tmdb_records(restore_azure=not dry_run)  # local partitions first, Azure restore fallback if absent
@@ -294,9 +307,9 @@ def process_omdb_movies_pipeline(run_date: str | None = None, dry_run: bool = Fa
             except RuntimeError as exc:
                 failed += 1
                 LOGGER.error("OMDb request deferred because all keys are exhausted: %s", exc)
-            except (requests.RequestException, ValueError):
+            except (requests.RequestException, ValueError) as exc:
                 failed += 1
-                LOGGER.exception("OMDb extraction failed for imdb_id=%s", imdb_id)
+                LOGGER.error("OMDb extraction failed for imdb_id=%s: %s", imdb_id, _safe_request_error(exc))
 
             completed_successes = sum(1 for item in pending_ids if item in records or item in not_found)
             if completed_successes >= CHECKPOINT_INTERVAL:

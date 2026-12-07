@@ -102,6 +102,14 @@ _SAFE_SOURCE_TYPES = {
     "string": {"string"},
     "boolean": {"boolean"},
 }
+_ARROW_TYPES = {
+    "bigint": pa.int64(),
+    "date": pa.date32(),
+    "double": pa.float64(),
+    "string": pa.string(),
+    "boolean": pa.bool_(),
+    "timestamp_ntz": pa.timestamp("us"),
+}
 
 
 def enforce_silver_schema(tables):
@@ -140,6 +148,21 @@ def enforce_silver_schema(tables):
             casts.append(F.col(column_name).cast(target_type).alias(column_name))
         enforced[table_name] = frame.select(*casts)
     return enforced
+
+
+def _silver_arrow_schema(table_name):
+    """Build the Arrow schema from the Silver contract, including empty tables."""
+    return pa.schema([
+        pa.field(column, _ARROW_TYPES[target_type])
+        for column, target_type in SILVER_OUTPUT_SCHEMA[table_name].items()
+    ])
+
+
+def _silver_arrow_table(table_name, frame):
+    """Collect one Silver frame as Arrow using its explicit contract schema."""
+    arrow_schema = _silver_arrow_schema(table_name)
+    batches = frame._collect_as_arrow()
+    return pa.Table.from_batches(batches, schema=arrow_schema)
 
 
 def download_bronze_files(spark, local_only=False):
@@ -212,14 +235,21 @@ def download_bronze_files(spark, local_only=False):
 
 def _read_latest_partition_records(spark, paths, id_column):
     """Read envelope JSON files and retain the newest partition per source ID."""
-    from pyspark.sql import Window
-
     frame = (spark.read.option("multiLine", True).json(paths)
              .select(F.explode("movies").alias("m"), F.input_file_name().alias("_source_path"))
              .select("m.*", F.regexp_extract("_source_path", r"/(\d{4}-\d{2}-\d{2})/", 1).alias("_partition_date")))
     if id_column not in frame.columns:
         raise ValueError(f"Bronze source files do not contain expected identifier column {id_column!r}")
-    window = Window.partitionBy(F.col(id_column)).orderBy(F.col("_partition_date").desc())
+    payload_columns = sorted(
+        column for column in frame.columns
+        if column not in {"_source_path", "_partition_date"}
+    )
+    payload_tie = F.to_json(F.struct(*[F.col(column) for column in payload_columns]))
+    window = Window.partitionBy(F.col(id_column)).orderBy(
+        F.col("_partition_date").desc(),
+        F.col("_source_path").desc(),
+        payload_tie.asc(),
+    )
     return (frame.withColumn("_partition_rank", F.row_number().over(window))
             .filter((F.col(id_column).isNull()) | (F.col("_partition_rank") == 1))
             .drop("_partition_date", "_partition_rank", "_source_path"))
@@ -262,8 +292,16 @@ def build_genres(movies):
     """dim_genre + bridge_movie_genre from the nested genres list."""
     g = movies.select("imdb_id", F.explode("genres").alias("g"))
     bridge = g.select("imdb_id", F.col("g.id").alias("genre_id")).dropDuplicates()
-    dim = (g.select(F.col("g.id").alias("genre_id"), F.col("g.name").alias("genre_name"))
-            .dropDuplicates(["genre_id"]))
+    dim = g.select(F.col("g.id").alias("genre_id"), F.col("g.name").alias("genre_name"))
+    tie = F.to_json(F.struct(*[F.col(column) for column in sorted(dim.columns)]))
+    window = Window.partitionBy("genre_id").orderBy(
+        F.col("genre_name").isNull().asc(),
+        F.length("genre_name").desc_nulls_last(),
+        F.lower("genre_name").asc_nulls_last(),
+        F.col("genre_name").asc_nulls_last(),
+        tie.asc(),
+    )
+    dim = dim.withColumn("_rn", F.row_number().over(window)).filter(F.col("_rn") == 1).drop("_rn")
     return dim, bridge
 
 
@@ -271,9 +309,21 @@ def build_companies(movies):
     """dim_production_company + bridge_movie_company from the nested production_companies list."""
     c = movies.select("imdb_id", F.explode("production_companies").alias("c"))
     bridge = c.select("imdb_id", F.col("c.id").alias("company_id")).dropDuplicates()
-    dim = (c.select(F.col("c.id").alias("company_id"), F.col("c.name").alias("company_name"),
-                    F.col("c.origin_country").alias("origin_country"))
-            .dropDuplicates(["company_id"]))
+    dim = c.select(F.col("c.id").alias("company_id"), F.col("c.name").alias("company_name"),
+                   F.col("c.origin_country").alias("origin_country"))
+    tie = F.to_json(F.struct(*[F.col(column) for column in sorted(dim.columns)]))
+    window = Window.partitionBy("company_id").orderBy(
+        F.col("company_name").isNull().asc(),
+        F.length("company_name").desc_nulls_last(),
+        F.lower("company_name").asc_nulls_last(),
+        F.col("company_name").asc_nulls_last(),
+        F.col("origin_country").isNull().asc(),
+        F.length("origin_country").desc_nulls_last(),
+        F.lower("origin_country").asc_nulls_last(),
+        F.col("origin_country").asc_nulls_last(),
+        tie.asc(),
+    )
+    dim = dim.withColumn("_rn", F.row_number().over(window)).filter(F.col("_rn") == 1).drop("_rn")
     return dim, bridge
 
 def build_people(movies):
@@ -400,11 +450,36 @@ def clean_bom(bom):
     return (selected.withColumn("_rn", F.row_number().over(Window.partitionBy("imdb_id").orderBy(F.col("bom_worldwide").desc_nulls_last(), F.col("bom_domestic").desc_nulls_last(), F.col("distributor").asc_nulls_last(), tie.asc())))
             .filter(F.col("_rn") == 1).drop("_rn"))
 
+def _normalized_distributor_name(column):
+    """Return the canonical distributor value shared by the fact and dimension."""
+    cleaned = F.trim(column)
+    return F.when(cleaned.isNull() | (cleaned == ""), F.lit("Unknown")).otherwise(cleaned)
+
+
+def _budget_tier(budget):
+    """Classify known budgets while preserving missing values as SQL NULL."""
+    return (F.when(budget.isNull(), F.lit(None).cast("string"))
+            .when(budget < 10_000_000, "Low")
+            .when(budget < 100_000_000, "Mid")
+            .otherwise("Blockbuster"))
+
+
 def build_dim_distributor(df):
     """One row per distributor ('Unknown' when missing) with a surrogate key."""
-    names = df.select(F.coalesce(F.col("distributor"), F.lit("Unknown")).alias("distributor_name")).distinct()
-    names = names.withColumn("_norm", F.lower(F.trim(F.col("distributor_name"))))
-    known = names.filter(F.col("_norm") != "unknown").withColumn("distributor_key", F.xxhash64("_norm"))
+    names = df.select(
+        F.col("distributor_name"), F.col("_distributor_norm").alias("_norm")
+    ).distinct()
+    known = names.filter(F.col("_norm") != "unknown").withColumn(
+        "distributor_key", F.xxhash64(F.col("_norm"))
+    ).filter(F.col("distributor_key") != -1)
+    # Hash collisions can map distinct normalized names to the same key. Keep
+    # the same deterministic representative every run before adding Unknown.
+    key_window = Window.partitionBy("distributor_key").orderBy(
+        F.col("distributor_name").asc_nulls_last()
+    )
+    known = (known.withColumn("_row_num", F.row_number().over(key_window))
+             .filter(F.col("_row_num") == 1)
+             .drop("_row_num"))
     unknown = names.sparkSession.createDataFrame([(-1, "Unknown", "unknown")], ["distributor_key", "distributor_name", "_norm"])
     return known.unionByName(unknown).select("distributor_key", "distributor_name")
 
@@ -412,9 +487,12 @@ def build_dim_distributor(df):
 def build_fact(movies, omdb, bom):
     """fact_movies: one row per movie, TMDb + OMDb + Mojo combined, with profit and ROI."""
     df = (movies.join(omdb, "imdb_id", "left").join(bom, "imdb_id", "left")
-          .withColumn("distributor_name", F.coalesce(F.col("distributor"), F.lit("Unknown"))))
+          .withColumn("distributor_name", _normalized_distributor_name(F.col("distributor")))
+          .withColumn("_distributor_norm", F.lower(F.trim(F.col("distributor_name"))))
+          .withColumn("distributor_key", F.when(
+              F.col("_distributor_norm") == "unknown", F.lit(-1)
+          ).otherwise(F.xxhash64(F.col("_distributor_norm")))))
     dim_distributor = build_dim_distributor(df)
-    df = df.join(dim_distributor, "distributor_name", "left")
 
     budget = F.col("budget")
     worldwide = F.coalesce(F.col("bom_worldwide"), F.col("revenue"))   # Mojo first, TMDb as fallback
@@ -422,7 +500,7 @@ def build_fact(movies, omdb, bom):
     international = F.coalesce(F.col("bom_international"),
                                F.when(worldwide.isNotNull() & domestic.isNotNull(), worldwide - domestic))
 
-    budget_tier = F.when(budget < 10_000_000, "Low").when(budget < 100_000_000, "Mid").otherwise("Blockbuster")
+    budget_tier = _budget_tier(budget)
     total_wins = F.coalesce(F.col("total_wins"), F.lit(0))
     oscar_wins = F.coalesce(F.col("oscar_wins"), F.lit(0))
     fact = df.select(
@@ -478,6 +556,16 @@ def check_integrity(tables):
         "dim_date": ["date_key"], "dim_genre": ["genre_id"], "dim_person": ["person_id"],
         "dim_production_company": ["company_id"], "dim_distributor": ["distributor_key"],
     }
+    unknown_keys = {
+        "dim_date": "date_key",
+        "dim_distributor": "distributor_key",
+        "dim_genre": "genre_id",
+        "dim_production_company": "company_id",
+        "dim_person": "person_id",
+    }
+    for table, key_col in unknown_keys.items():
+        unknown_count = tables[table].filter(F.col(key_col) == -1).count()
+        checks[f"{table}: Unknown member count"] = abs(unknown_count - 1)
     composite_keys = {
         "bridge_movie_genre": ["imdb_id", "genre_id"],
         "bridge_movie_company": ["imdb_id", "company_id"],
@@ -508,7 +596,7 @@ def write_silver(tables, run_date=None):
     if run_date:
         output_roots.append(PROCESSED_DIR / run_date)
     for name, df in tables.items():
-        arrow_table = pa.Table.from_batches(df._collect_as_arrow())
+        arrow_table = _silver_arrow_table(name, df)
         for output_root in output_roots:
             output_root.mkdir(parents=True, exist_ok=True)
             destination = output_root / f"{name}.parquet"
@@ -559,10 +647,11 @@ def run_spark_transformation(run_date=None, local_only=False):
         dim_date = build_dim_date(movies)
         fact, dim_distributor = build_fact(movies, omdb, bom)
 
-        # Add the unknown member to every dimension, keeping each schema intact.
+        # Add one canonical Unknown member per dimension, keeping each schema intact.
         def with_unknown(frame, key_col, values):
             unknown = frame.sparkSession.createDataFrame([values], frame.schema)
-            return frame.unionByName(unknown).dropDuplicates([key_col])
+            source_rows = frame.filter(F.col(key_col).isNull() | (F.col(key_col) != -1))
+            return source_rows.unionByName(unknown)
         dim_date = with_unknown(dim_date, "date_key", (-1, None, None, None, None, "Unknown", "Unknown"))
         dim_genre = with_unknown(dim_genre, "genre_id", (-1, "Unknown"))
         dim_company = with_unknown(dim_company, "company_id", (-1, "Unknown", "Unknown"))
@@ -600,10 +689,22 @@ def run_spark_transformation(run_date=None, local_only=False):
         for name, df in tables.items():
             print(name, df.count())
 
+        # Remove prior pass markers before validation/export so failed runs cannot
+        # leave a stale successful quality report behind.
+        report_paths = [PROCESSED_DIR / "silver_quality_report.json"]
+        if run_date:
+            report_paths.append(PROCESSED_DIR / run_date / "silver_quality_report.json")
+        for report_path in report_paths:
+            report_path.unlink(missing_ok=True)
+
         # Validate relationships
         check_integrity(tables)
 
         quality["integrity_assertions"] = "passed"
+        # Persist latest and optional date-stamped Silver tables locally.
+        write_silver(tables, run_date=run_date)
+
+        # Publish the pass report only after every Parquet table has been written.
         PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
         report = json.dumps(quality, indent=2)
         (PROCESSED_DIR / "silver_quality_report.json").write_text(report, encoding="utf-8")
@@ -612,9 +713,6 @@ def run_spark_transformation(run_date=None, local_only=False):
             snapshot_dir.mkdir(parents=True, exist_ok=True)
             (snapshot_dir / "silver_quality_report.json").write_text(report, encoding="utf-8")
         LOGGER.info("Silver quality report written", extra={"event": "silver_quality_report_written"})
-
-        # Persist latest and optional date-stamped Silver tables locally.
-        write_silver(tables, run_date=run_date)
 
         # Display a sample of the fact table
         fact.select(

@@ -3,7 +3,17 @@ FROM apache/airflow:2.10.4-python3.11
 USER root
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
-        docker.io unixodbc-dev \
+        ca-certificates curl docker.io gnupg unixodbc-dev \
+    && . /etc/os-release \
+    && test -n "${VERSION_ID}" \
+    && test -n "${VERSION_CODENAME}" \
+    && install -d -m 0755 /etc/apt/keyrings \
+    && curl --fail --location --silent --show-error https://packages.microsoft.com/keys/microsoft.asc \
+        | gpg --dearmor --yes -o /etc/apt/keyrings/microsoft-prod.gpg \
+    && chmod 0644 /etc/apt/keyrings/microsoft-prod.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/${ID}/${VERSION_ID}/prod ${VERSION_CODENAME} main" \
+        > /etc/apt/sources.list.d/microsoft-prod.list \
+    && apt-get update \
     && ACCEPT_EULA=Y apt-get install --yes --no-install-recommends msodbcsql18 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*

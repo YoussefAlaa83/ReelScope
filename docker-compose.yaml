@@ -8,13 +8,14 @@ x-airflow-common: &airflow-common
   environment:
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
     AIRFLOW__CORE__LOAD_EXAMPLES: "False"
-    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER:-airflow}:${AIRFLOW_DB_PASSWORD:-airflow}@postgres-airflow:5432/${AIRFLOW_DB_NAME:-airflow}
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER:?Set AIRFLOW_DB_USER in .env}:${AIRFLOW_DB_PASSWORD:?Set AIRFLOW_DB_PASSWORD in .env}@postgres-airflow:5432/${AIRFLOW_DB_NAME:-airflow}
     PYTHONPATH: /opt/airflow
     PYTHONUNBUFFERED: "1"
     # Containers reach the Windows host through Docker Desktop DNS. SQL auth is
     # the default for Linux containers; set SQLSERVER_DOCKER_TRUSTED_CONNECTION=true
     # only when a working Kerberos/Integrated Authentication setup is available.
-    SQLSERVER_HOST: ${SQLSERVER_DOCKER_HOST:-host.docker.internal\SQLEXPRESS}
+    SQLSERVER_HOST: ${SQLSERVER_DOCKER_HOST:-host.docker.internal}
+    SQLSERVER_PORT: ${SQLSERVER_PORT:-}
     SQLSERVER_DATABASE: ${SQLSERVER_DATABASE:-ReelScope_DW}
     SQLSERVER_TRUSTED_CONNECTION: ${SQLSERVER_DOCKER_TRUSTED_CONNECTION:-false}
     SQLSERVER_ODBC_DRIVER: ${SQLSERVER_ODBC_DRIVER:-auto}
@@ -96,13 +97,13 @@ services:
     image: postgres:15
     container_name: reelscope-airflow-postgres
     environment:
-      POSTGRES_USER: "${AIRFLOW_DB_USER:-airflow}"
-      POSTGRES_PASSWORD: "${AIRFLOW_DB_PASSWORD:-airflow}"
+      POSTGRES_USER: "${AIRFLOW_DB_USER:?Set AIRFLOW_DB_USER in .env}"
+      POSTGRES_PASSWORD: "${AIRFLOW_DB_PASSWORD:?Set AIRFLOW_DB_PASSWORD in .env}"
       POSTGRES_DB: "${AIRFLOW_DB_NAME:-airflow}"
     volumes:
       - postgres_airflow_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${AIRFLOW_DB_USER:-airflow} -d ${AIRFLOW_DB_NAME:-airflow}"]
+      test: ["CMD-SHELL", "pg_isready -U ${AIRFLOW_DB_USER:?Set AIRFLOW_DB_USER in .env} -d ${AIRFLOW_DB_NAME:-airflow}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -113,6 +114,8 @@ services:
   airflow-init:
     <<: *airflow-common
     container_name: reelscope-airflow-init
+    environment:
+      AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER:-admin}
     depends_on:
       postgres-airflow:
         condition: service_healthy
@@ -123,10 +126,10 @@ services:
       - |
         set -euo pipefail
         airflow db migrate
-        if airflow users list --output json | python -c 'import json,sys; users=json.load(sys.stdin); sys.exit(not any(user.get("username") == "admin" for user in users))'; then
+        if airflow users list --output json | python -c 'import json,os,sys; users=json.load(sys.stdin); username=os.environ.get("AIRFLOW_ADMIN_USER", "admin"); sys.exit(not any(user.get("username") == username for user in users))'; then
           echo "Airflow admin user already exists"
         else
-          airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@example.com
+          airflow users create --username "${AIRFLOW_ADMIN_USER:-admin}" --password "${AIRFLOW_ADMIN_PASSWORD:?Set AIRFLOW_ADMIN_PASSWORD in .env}" --firstname Admin --lastname User --role Admin --email admin@example.com
         fi
 
   airflow-webserver:
