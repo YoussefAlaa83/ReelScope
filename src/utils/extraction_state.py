@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import fnmatch
 import json
 import os
 import re
+import tempfile
+import time
+import uuid
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -18,7 +23,7 @@ _RUN_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def add_run_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--run-date", default=date.today().isoformat(), help="Output partition date (YYYY-MM-DD)")
+    parser.add_argument("--run-date", default=datetime.now(timezone.utc).date().isoformat(), help="Output partition date (YYYY-MM-DD)")
     parser.add_argument("--dry-run", action="store_true", help="Count candidates without API calls or writes")
 
 
@@ -54,58 +59,100 @@ def checkpointed_ids(source: str) -> set[str]:
 
 def _atomic_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     with temporary.open("w", encoding="utf-8", newline="\n") as handle:
         json.dump(payload, handle, ensure_ascii=False, indent=2)
         handle.flush()
         os.fsync(handle.fileno())
-    temporary.replace(path)
+    os.replace(temporary, path)
+
+
+def _lock_path(path: Path) -> Path:
+    """Use a stable system-temp lock so state data directories remain untouched."""
+    identity = hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()
+    return Path(tempfile.gettempdir()) / f"reelscope-state-{identity}.lock"
+
+
+@contextmanager
+def _advisory_lock(path: Path):
+    """Acquire a cross-process advisory lock on POSIX and Windows."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def update_checkpoint(source: str, ids: Iterable[str | int]) -> None:
     """Atomically union completed IDs, never removing existing source entries."""
     if source not in {"tmdb", "omdb", "bom"}:
         raise ValueError(f"Unknown extraction source {source!r}")
-    state = load_state()
-    sources = state.setdefault("sources", {})
-    existing = sources.get(source, [])
-    if not isinstance(existing, list):
-        raise ValueError(f"Checkpoint source {source!r} must be a list")
-    # Keep the original list and its order intact; append only unseen IDs.
-    merged = list(existing)
-    seen = {str(value).strip() for value in existing if str(value).strip()}
-    for value in ids:
-        normalized = str(value).strip()
-        if normalized and normalized not in seen:
-            merged.append(normalized)
-            seen.add(normalized)
-    sources[source] = merged
-    state.setdefault("version", 1)
-    _atomic_json(EXTRACTION_STATE_PATH, state)
+    with _advisory_lock(_lock_path(EXTRACTION_STATE_PATH)):
+        state = load_state()
+        sources = state.setdefault("sources", {})
+        existing = sources.get(source, [])
+        if not isinstance(existing, list):
+            raise ValueError(f"Checkpoint source {source!r} must be a list")
+        # Keep the original list and its order intact; append only unseen IDs.
+        merged = list(existing)
+        seen = {str(value).strip() for value in existing if str(value).strip()}
+        for value in ids:
+            normalized = str(value).strip()
+            if normalized and normalized not in seen:
+                merged.append(normalized)
+                seen.add(normalized)
+        sources[source] = merged
+        state.setdefault("version", 1)
+        _atomic_json(EXTRACTION_STATE_PATH, state)
 
 
 def reserve_daily_quota(key_fingerprint: str, limit: int = 1000, block_size: int = 25) -> int:
     """Atomically reserve a small daily request block so restarts cannot exceed quota."""
-    today = datetime.now(timezone.utc).date().isoformat()
-    if OMDB_DAILY_USAGE_PATH.exists():
-        try:
-            state = json.loads(OMDB_DAILY_USAGE_PATH.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise RuntimeError(f"Invalid OMDb daily quota state: {OMDB_DAILY_USAGE_PATH}") from exc
-        if not isinstance(state, dict):
-            raise ValueError("OMDb daily quota state must be a JSON object")
-    else:
-        state = {}
-    if state.get("utc_date") != today:
-        state = {"utc_date": today, "reserved": {}}
-    reserved_by_key = state.setdefault("reserved", {})
-    reserved = int(reserved_by_key.get(key_fingerprint, 0))
-    block = max(0, min(block_size, limit - reserved))
-    if block:
-        reserved_by_key[key_fingerprint] = reserved + block
-        CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
-        _atomic_json(OMDB_DAILY_USAGE_PATH, state)
-    return block
+    with _advisory_lock(_lock_path(OMDB_DAILY_USAGE_PATH)):
+        today = datetime.now(timezone.utc).date().isoformat()
+        if OMDB_DAILY_USAGE_PATH.exists():
+            try:
+                state = json.loads(OMDB_DAILY_USAGE_PATH.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise RuntimeError(f"Invalid OMDb daily quota state: {OMDB_DAILY_USAGE_PATH}") from exc
+            if not isinstance(state, dict):
+                raise ValueError("OMDb daily quota state must be a JSON object")
+        else:
+            state = {}
+        if state.get("utc_date") != today:
+            state = {"utc_date": today, "reserved": {}}
+        reserved_by_key = state.setdefault("reserved", {})
+        reserved = int(reserved_by_key.get(key_fingerprint, 0))
+        block = max(0, min(block_size, limit - reserved))
+        if block:
+            reserved_by_key[key_fingerprint] = reserved + block
+            CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+            _atomic_json(OMDB_DAILY_USAGE_PATH, state)
+        return block
 
 
 def partition_dir(run_date: str, *, create: bool = True) -> Path:

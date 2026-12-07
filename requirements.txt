@@ -7,4 +7,4 @@ azure-storage-blob
 pyodbc
 sqlalchemy
 lxml
-pyarrow
+pyarrow>=4,<13

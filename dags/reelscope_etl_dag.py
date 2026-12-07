@@ -31,11 +31,29 @@ def _validate_pipeline_environment() -> None:
             + ", ".join(missing)
         )
 
-    # Import at task runtime, not DAG parse time; this checks pyodbc and driver
-    # availability without opening a database connection.
-    from src.load.load_to_sqlserver import _connection_settings
+    # Import at task runtime, then validate driver/configuration and verify SQL
+    # connectivity with a short, read-only SELECT before extraction begins.
+    from src.load.load_to_sqlserver import (
+        _connection_settings,
+        _connection_string,
+        _redact_connection_error,
+    )
+    import pyodbc
 
-    _connection_settings()
+    settings = _connection_settings()
+    connection_string = _connection_string(*settings)
+    try:
+        with pyodbc.connect(connection_string, timeout=5) as connection:
+            cursor = connection.cursor()
+            cursor.timeout = 5
+            cursor.execute("SELECT 1")
+            if cursor.fetchone()[0] != 1:
+                raise RuntimeError("SQL Server preflight SELECT 1 returned an unexpected result")
+    except Exception as exc:
+        raise RuntimeError(
+            "SQL Server connectivity preflight failed: "
+            + _redact_connection_error(exc)
+        ) from None
 
 
 def _verify_sqlserver_gold() -> dict[str, int]:
@@ -75,7 +93,7 @@ with DAG(
     extract_env = {"PYTHONPATH": "/opt/airflow"}
     extract_tmdb = BashOperator(
         task_id="extract_tmdb",
-        bash_command="python /opt/airflow/src/extract/tmdb_extractor.py --run-date {{ ds }}",
+        bash_command="python /opt/airflow/src/extract/tmdb_extractor.py --run-date {{ macros.datetime.now().strftime('%Y-%m-%d') }}",
         cwd="/opt/airflow",
         env=extract_env,
         append_env=True,
@@ -83,7 +101,7 @@ with DAG(
     )
     extract_omdb = BashOperator(
         task_id="extract_omdb",
-        bash_command="python /opt/airflow/src/extract/omdb_extractor.py --run-date {{ ds }}",
+        bash_command="python /opt/airflow/src/extract/omdb_extractor.py --run-date {{ macros.datetime.now().strftime('%Y-%m-%d') }}",
         cwd="/opt/airflow",
         env=extract_env,
         append_env=True,
@@ -91,7 +109,7 @@ with DAG(
     )
     extract_bom = BashOperator(
         task_id="extract_bom",
-        bash_command="python /opt/airflow/src/extract/bom_extractor.py --run-date {{ ds }}",
+        bash_command="python /opt/airflow/src/extract/bom_extractor.py --run-date {{ macros.datetime.now().strftime('%Y-%m-%d') }}",
         cwd="/opt/airflow",
         env=extract_env,
         append_env=True,
@@ -107,7 +125,8 @@ with DAG(
             "reelscope-spark-master "
             "/opt/spark/bin/spark-submit "
             "--master spark://spark-master:7077 "
-            "/opt/spark/work-dir/src/transform/clean_and_transform.py"
+            "/opt/spark/work-dir/src/transform/clean_and_transform.py "
+            "--run-date {{ macros.datetime.now().strftime('%Y-%m-%d') }}"
         ),
         cwd="/opt/airflow",
     )

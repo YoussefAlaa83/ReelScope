@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import glob
 import argparse
 import json
 import logging
+import os
 import random
 import re
 import time
-from datetime import datetime
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
@@ -20,7 +21,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from src.utils.config import RAW_DATA_DIR, REQUEST_TIMEOUT
-from src.utils.azure_storage import list_blobs, download_blob_to_local, upload_file_to_adls
+from src.utils.azure_storage import upload_file_to_adls
 from src.utils.extraction_state import (
     add_run_arguments,
     checkpointed_ids,
@@ -31,10 +32,6 @@ from src.utils.extraction_state import (
     upload_partitioned,
     validate_run_date,
     write_run_metrics,
-)
-from src.utils.extraction_state import (
-    add_run_arguments, checkpointed_ids, partition_dir, print_dry_run,
-    update_checkpoint, upload_partitioned, validate_run_date,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -66,19 +63,6 @@ def _create_session() -> requests.Session:
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     return session
-
-
-def _latest_tmdb_details_file() -> Path:
-    """Return the newest detailed TMDb input file in the configured raw folder."""
-    paths = list(Path(RAW_DATA_DIR).rglob("tmdb_detailed_movies_*.json"))
-    if paths:
-        return max(paths, key=lambda path: path.stat().st_mtime)
-    blobs = sorted(blob.name for blob in list_blobs("raw/tmdb/tmdb_detailed_movies_") if blob.name.endswith(".json"))
-    if blobs:
-        restored = Path(RAW_DATA_DIR) / Path(blobs[-1]).name
-        if download_blob_to_local(blobs[-1], restored):
-            return restored
-    raise FileNotFoundError(f"No TMDb detailed movies file found locally or in Azure Bronze ({RAW_DATA_DIR})")
 
 
 def _load_imdb_ids(path: Path) -> list[str]:
@@ -116,30 +100,6 @@ def _all_tmdb_imdb_ids(restore_azure: bool = True) -> list[str]:
     return ids
 
 
-def _output_paths() -> tuple[Path, Path]:
-    """Reuse newest output pair irrespective of today's date, for midnight-safe resume."""
-    folder = Path(RAW_DATA_DIR)
-    files = [Path(p) for p in glob.glob(str(folder / "bom_movies_*.json"))]
-    if files:
-        output = max(files, key=lambda path: path.stat().st_mtime)
-    else:
-        blobs = list_blobs("raw/bom/bom_movies_")
-        matching = sorted((blob.name for blob in blobs if blob.name.endswith(".json")), reverse=True)
-        if matching:
-            blob_name = matching[0]
-            output = folder / Path(blob_name).name
-            download_blob_to_local(blob_name, output)
-        else:
-            output = folder / f"bom_movies_{datetime.now():%m_%d_%Y}.json"
-    date_suffix = output.stem.removeprefix("bom_movies_")
-    skipped = folder / f"bom_skipped_ids_{date_suffix}.json"
-    if not skipped.exists():
-        for blob in list_blobs(f"raw/bom/bom_skipped_ids_{date_suffix}.json"):
-            download_blob_to_local(blob.name, skipped)
-            break
-    return output, skipped
-
-
 def _read_json(path: Path, key: str) -> list[Any]:
     if not path.exists():
         return []
@@ -153,10 +113,10 @@ def _read_json(path: Path, key: str) -> list[Any]:
 
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
+    temp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     with temp.open("w", encoding="utf-8") as file:
         json.dump(payload, file, ensure_ascii=False, indent=2)
-    temp.replace(path)
+    os.replace(temp, path)
 
 
 def _save(output_path: Path, skipped_path: Path, movies: list[dict[str, Any]], skipped: set[str]) -> None:
@@ -304,9 +264,9 @@ def extract_bom(
     run_date: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Sequentially scrape new TMDb movie IDs, flushing every 100 successes."""
-    run_date = validate_run_date(run_date or datetime.now().date().isoformat())
-    started = datetime.now().astimezone()
+    """Sequentially scrape new TMDb movie IDs, flushing every 100 completed outcomes."""
+    run_date = validate_run_date(run_date or datetime.now(timezone.utc).date().isoformat())
+    started = datetime.now(timezone.utc)
     imdb_ids = _all_tmdb_imdb_ids(restore_azure=not dry_run)
     if not list(Path(RAW_DATA_DIR).rglob("tmdb_detailed_movies_*.json")):
         raise FileNotFoundError("No TMDb detail partitions found locally or in Azure Bronze")
@@ -367,6 +327,7 @@ def extract_bom(
             skipped.add(imdb_id)
             pending_ids.append(imdb_id)
             not_found_count += 1
+            since_flush += 1
         elif outcome == "ok" and record is not None:
             movie_by_id[imdb_id] = record
             pending_ids.append(imdb_id)
@@ -386,9 +347,9 @@ def extract_bom(
         _save(output_path, skipped_path, list(movie_by_id.values()), skipped)
         _upload_to_azure((output_path, skipped_path), run_date)
 
-    finished = datetime.now().astimezone()
+    finished = datetime.now(timezone.utc)
     metrics = {
-        "started_at": started.isoformat(), "finished_at": finished.isoformat(),
+        "started_at_utc": started.isoformat(), "completed_at_utc": finished.isoformat(),
         "duration_seconds": round((finished - started).total_seconds(), 3),
         "candidates": len(set(imdb_ids)), "already_completed": already_completed,
         "fetched": fetched, "not_found": not_found_count, "failed_or_deferred": failed,

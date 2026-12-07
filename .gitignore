@@ -28,6 +28,9 @@ logs/
 *.log
 
 data/checkpoints/
-data/checkpoints/
 
 # Power BI / Streamlit snapshot exports are intended to be versioned.
+
+# Local scratch references
+ReelScope_History.md
+ReelScope_Full_Codebase.md

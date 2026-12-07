@@ -65,14 +65,15 @@ class JsonFormatter(logging.Formatter):
 
 def configure_logging(level: str | None = None) -> None:
     """Configure root logging with JSON output; safe to call more than once."""
+    root_logger = logging.getLogger()
+    if root_logger.handlers:
+        return
     configured_level = (level or os.getenv("LOG_LEVEL", "INFO")).upper()
     numeric_level = getattr(logging, configured_level, None)
     if not isinstance(numeric_level, int):
         raise ValueError(f"Invalid LOG_LEVEL {configured_level!r}; use DEBUG, INFO, WARNING, ERROR, or CRITICAL")
     handler = logging.StreamHandler()
     handler.setFormatter(JsonFormatter())
-    root_logger = logging.getLogger()
-    root_logger.handlers.clear()
     root_logger.addHandler(handler)
     root_logger.setLevel(numeric_level)
 
@@ -109,18 +110,6 @@ def get_tmdb_api_key() -> str:
     if value.lower().startswith(("your_", "replace_with_")):
         raise ValueError("TMDB_API_KEY still contains an example placeholder")
     return value
-
-
-def _boolean(name: str, default: bool = False) -> bool:
-    value = os.getenv(name)
-    if value is None:
-        return default
-    normalized = value.strip().lower()
-    if normalized in {"1", "true", "yes", "on"}:
-        return True
-    if normalized in {"0", "false", "no", "off"}:
-        return False
-    raise ValueError(f"{name} must be a boolean (true/false, 1/0, yes/no, on/off)")
 
 
 def _boolean_value(name: str, value: str) -> bool:

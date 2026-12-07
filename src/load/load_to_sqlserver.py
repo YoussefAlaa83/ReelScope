@@ -78,20 +78,63 @@ def _detect_driver() -> str:
 
 
 def _connection_settings() -> tuple[str, str, str, bool, str | None, str | None]:
-    host = os.getenv("SQLSERVER_HOST", "Youssef\\SQLEXPRESS").strip()
-    database = os.getenv("SQLSERVER_DATABASE", "ReelScope_DW").strip()
-    driver_setting = os.getenv("SQLSERVER_ODBC_DRIVER", "auto").strip()
+    host = (
+        os.getenv("SQLSERVER_HOST", "").strip()
+        or os.getenv("DB_SERVER", "").strip()
+        or "Youssef\\SQLEXPRESS"
+    )
+    database = (
+        os.getenv("SQLSERVER_DATABASE", "").strip()
+        or os.getenv("DB_NAME", "").strip()
+        or "ReelScope_DW"
+    )
+    driver_setting = (
+        os.getenv("SQLSERVER_ODBC_DRIVER", "").strip()
+        or os.getenv("DB_DRIVER", "").strip()
+        or "auto"
+    )
     if not host or not database:
         raise ValueError("SQLSERVER_HOST and SQLSERVER_DATABASE must be set")
+    if database != "ReelScope_DW":
+        raise ValueError(
+            "SQLSERVER_DATABASE must be 'ReelScope_DW' to match "
+            "sql/create_dwh_schema.sql"
+        )
+
+    port = os.getenv("SQLSERVER_PORT", "").strip()
+    if port:
+        try:
+            port_number = int(port)
+        except ValueError as exc:
+            raise ValueError("SQLSERVER_PORT must be an integer from 1 to 65535") from exc
+        if not 1 <= port_number <= 65535:
+            raise ValueError("SQLSERVER_PORT must be an integer from 1 to 65535")
+        if "\\" in host or "," in host:
+            raise ValueError(
+                "Set SQLSERVER_PORT with a host name only; do not combine it "
+                "with a SQL Server instance name or existing port"
+            )
+        host = f"{host},{port_number}"
+
     driver = _detect_driver() if driver_setting.casefold() in {"", "auto"} else driver_setting
-    trusted = os.getenv("SQLSERVER_TRUSTED_CONNECTION", "true").strip().casefold()
-    if trusted not in {"true", "false", "1", "0", "yes", "no", "on", "off"}:
-        raise ValueError("SQLSERVER_TRUSTED_CONNECTION must be a boolean")
-    trusted_connection = trusted in {"true", "1", "yes", "on"}
-    user = os.getenv("SQLSERVER_USER", "").strip() or os.getenv("DB_USER", "").strip() or None
+    user = (
+        os.getenv("SQLSERVER_USER", "").strip()
+        or os.getenv("DB_USER", "").strip()
+        or None
+    )
     password = os.getenv("SQLSERVER_PASSWORD") or os.getenv("DB_PASSWORD") or None
     if bool(user) != bool(password):
         raise ValueError("Set both SQLSERVER_USER/SQLSERVER_PASSWORD or neither")
+
+    trusted_setting = (
+        os.getenv("SQLSERVER_TRUSTED_CONNECTION", "").strip()
+        or os.getenv("DB_TRUSTED_CONNECTION", "").strip()
+        or ("false" if user and password else "true")
+    )
+    trusted = trusted_setting.casefold()
+    if trusted not in {"true", "false", "1", "0", "yes", "no", "on", "off"}:
+        raise ValueError("SQLSERVER_TRUSTED_CONNECTION must be a boolean")
+    trusted_connection = trusted in {"true", "1", "yes", "on"}
     if trusted_connection and user:
         raise ValueError("Choose Trusted Connection or SQL Server username/password, not both")
     if not trusted_connection and not user:
@@ -127,6 +170,21 @@ def _connection_string(
     else:
         parts.extend((f"UID={_odbc_brace(user or '')}", f"PWD={_odbc_brace(password or '')}"))
     return ";".join(parts) + ";"
+
+
+def _redact_connection_error(error: Exception) -> str:
+    """Scrub ODBC credentials from driver diagnostics before displaying them."""
+    message = str(error)
+    message = re.sub(
+        r"(?i)(\b(?:PWD|PASSWORD|UID|USER\s+ID)\s*=\s*)(?:\{(?:[^}]|}})*\}|[^;\s]+)",
+        r"\1[REDACTED]",
+        message,
+    )
+    return re.sub(
+        r"(?i)(login failed for user\s+)[^;\r\n]+",
+        r"\1[REDACTED]",
+        message,
+    )
 
 
 def _split_sql_batches(script: str) -> list[str]:
@@ -289,6 +347,57 @@ FROM @merge_actions;
 """
 
 
+def _validate_staging_rows(cursor, table_name: str) -> None:
+    """Reject target truncation and invalid casts before any Gold MERGE."""
+    columns = list(TABLE_COLUMNS[table_name])
+    target_types = _gold_target_types(table_name, columns)
+    key_columns = TABLE_KEYS[table_name]
+    key_sql = " + N'|' + ".join(
+        f"COALESCE(CONVERT(NVARCHAR(4000), source.[{key}]), N'<NULL>')"
+        for key in key_columns
+    )
+    staging = f"stg.[{table_name}]"
+    validations: list[tuple[str, str]] = []
+    for key in key_columns:
+        validations.append((f"{key}: NULL key", f"source.[{key}] IS NULL"))
+
+    for column in columns:
+        target_type = target_types[column]
+        nvarchar = re.fullmatch(r"NVARCHAR\((\d+)\)", target_type, re.IGNORECASE)
+        if nvarchar:
+            max_length = int(nvarchar.group(1))
+            invalid = (
+                f"source.[{column}] IS NOT NULL AND "
+                f"DATALENGTH(source.[{column}]) > {max_length * 2}"
+            )
+            description = f"{column}: exceeds NVARCHAR({max_length})"
+        else:
+            invalid = (
+                f"source.[{column}] IS NOT NULL AND "
+                f"TRY_CAST(source.[{column}] AS {target_type}) IS NULL"
+            )
+            description = f"{column}: cannot cast to {target_type}"
+        validations.append((description, invalid))
+
+    if not validations:
+        return
+    where_clause = " OR ".join(condition for _, condition in validations)
+    case_clause = " ".join(
+        f"WHEN {condition} THEN N'{description}'"
+        for description, condition in validations
+    )
+    cursor.execute(
+        f"SELECT TOP (1) {key_sql}, CASE {case_clause} END "
+        f"FROM {staging} AS source WHERE {where_clause}"
+    )
+    row = cursor.fetchone()
+    if row:
+        raise ValueError(
+            f"Pre-merge validation failed for {table_name}: {row[1]} "
+            f"(key={row[0]})"
+        )
+
+
 def _read_merge_counts(cursor) -> tuple[int, int]:
     while cursor.description is None:
         if not cursor.nextset():
@@ -308,12 +417,13 @@ def _audit(cursor, run_id: str, table_name: str, rows_staged: int,
 
 
 def _process_table(connection, run_id: str, table_name: str) -> dict[str, int | str]:
-    columns, rows, rows_staged = _load_parquet(table_name)
-    cursor = connection.cursor()
-    placeholders = ", ".join("?" for _ in columns)
-    col_sql = ", ".join(f"[{column}]" for column in columns)
-    stage = f"stg.[{table_name}]"
+    rows_staged = 0
     try:
+        columns, rows, rows_staged = _load_parquet(table_name)
+        cursor = connection.cursor()
+        placeholders = ", ".join("?" for _ in columns)
+        col_sql = ", ".join(f"[{column}]" for column in columns)
+        stage = f"stg.[{table_name}]"
         cursor.execute(f"TRUNCATE TABLE {stage}")
         if rows:
             cursor.fast_executemany = True
@@ -321,6 +431,7 @@ def _process_table(connection, run_id: str, table_name: str) -> dict[str, int | 
                 f"INSERT INTO {stage} ({col_sql}) VALUES ({placeholders})",
                 rows,
             )
+        _validate_staging_rows(cursor, table_name)
         cursor.execute(_merge_sql(table_name, columns))
         rows_inserted, rows_updated = _read_merge_counts(cursor)
         _audit(cursor, run_id, table_name, rows_staged, rows_inserted, rows_updated, "SUCCEEDED")
@@ -393,7 +504,14 @@ def verify_gold_warehouse() -> dict[str, int]:
         host, database, driver, trusted, user, password
     )
     expected_tables = set(LOAD_ORDER)
-    with pyodbc.connect(connection_string, autocommit=True) as connection:
+    try:
+        connection = pyodbc.connect(connection_string, autocommit=True)
+    except pyodbc.Error as exc:
+        raise RuntimeError(
+            "SQL Server verification connection failed: "
+            + _redact_connection_error(exc)
+        ) from None
+    with connection:
         cursor = connection.cursor()
         cursor.execute(
             "SELECT TOP (1) run_id FROM dbo.etl_load_audit "
@@ -422,6 +540,25 @@ def verify_gold_warehouse() -> dict[str, int]:
             counts[table_name] = int(cursor.fetchone()[0])
         if counts["fact_movies"] == 0:
             raise RuntimeError("Gold data quality failed: dbo.fact_movies is empty")
+
+        unknown_key_columns = {
+            "dim_date": "date_key",
+            "dim_distributor": "distributor_key",
+            "dim_genre": "genre_id",
+            "dim_production_company": "company_id",
+            "dim_person": "person_id",
+        }
+        for table_name, key_column in unknown_key_columns.items():
+            cursor.execute(
+                f"SELECT COUNT_BIG(*) FROM dbo.[{table_name}] "
+                f"WHERE [{key_column}] = -1"
+            )
+            sentinel_count = int(cursor.fetchone()[0])
+            if sentinel_count != 1:
+                raise RuntimeError(
+                    f"Gold data quality failed: dbo.{table_name} must contain "
+                    f"exactly one -1 Unknown row; found {sentinel_count}"
+                )
 
         integrity_queries = {
             "fact_date_orphans": (
@@ -472,7 +609,7 @@ def main() -> int:
     try:
         run_local_silver_to_sqlserver()
     except Exception as exc:
-        print(f"SQL Server load failed: {exc}", file=sys.stderr)
+        print(f"SQL Server load failed: {_redact_connection_error(exc)}", file=sys.stderr)
         return 1
     return 0
 
