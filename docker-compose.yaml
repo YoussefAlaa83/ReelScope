@@ -53,7 +53,6 @@ services:
         -Dspark.jars.ivy=/tmp/.ivy2
         -Dsun.net.client.defaultConnectTimeout=60000
         -Dsun.net.client.defaultReadTimeout=60000
-    environment_files_note: []
     env_file:
       - .env
     working_dir: /opt/spark/work-dir
