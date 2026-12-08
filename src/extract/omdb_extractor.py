@@ -18,7 +18,6 @@ from typing import Any
 
 import requests
 
-from src.utils.azure_storage import upload_file_to_adls
 from src.utils.config import OMDB_API_KEYS, RAW_DATA_DIR, REQUEST_TIMEOUT
 from src.utils.extraction_state import (
     add_run_arguments,
@@ -49,6 +48,26 @@ def _safe_request_error(error: Exception) -> str:
     )
 
 
+def _retry_after_seconds(value: str | None, attempt: int) -> float:
+    """Parse Retry-After seconds or cap retry backoff to a safe bound."""
+    if value:
+        try:
+            return min(30.0, max(0.0, float(value)))
+        except ValueError:
+            pass
+    return min(2 ** max(0, attempt), 8)
+
+
+def _optional_upload_to_adls(path: Path, run_date: str) -> None:
+    """Upload to ADLS only when azure_storage is available and configured."""
+    try:
+        from src.utils.azure_storage import upload_file_to_adls
+    except ImportError:
+        LOGGER.debug("azure_storage unavailable; skipping ADLS upload for %s", path)
+        return
+    upload_partitioned(upload_file_to_adls, path, run_date, "omdb")
+
+
 class _KeyPool:
     """Thread-safe round-robin key allocator with per-run quota accounting."""
 
@@ -58,6 +77,7 @@ class _KeyPool:
         self._active = set(range(len(self._keys)))
         self._requests = [0] * len(self._keys)
         self._remaining_reserved = [0] * len(self._keys)
+        self._cooldown_until: dict[int, float] = {}
         self._next = 0
         self._exhausted_reason: dict[int, str] = {}
 
@@ -67,9 +87,12 @@ class _KeyPool:
 
     def acquire(self) -> tuple[int, str]:
         with self._lock:
+            now = time.monotonic()
             for offset in range(len(self._keys)):
                 index = (self._next + offset) % len(self._keys)
                 if index not in self._active:
+                    continue
+                if self._cooldown_until.get(index, 0.0) > now:
                     continue
                 if self._remaining_reserved[index] <= 0:
                     fingerprint = hashlib.sha256(self._keys[index].encode("utf-8")).hexdigest()
@@ -84,7 +107,14 @@ class _KeyPool:
                 self._requests[index] += 1
                 self._next = (index + 1) % len(self._keys)
                 return index, self._keys[index]
-        raise RuntimeError("All configured OMDb API keys are exhausted for this run")
+        raise RuntimeError("All configured OMDb API keys are exhausted or cooling down for this run")
+
+    def throttle(self, index: int, delay_seconds: float) -> None:
+        with self._lock:
+            self._cooldown_until[index] = max(
+                self._cooldown_until.get(index, 0.0),
+                time.monotonic() + max(0.5, min(30.0, delay_seconds)),
+            )
 
     def exhaust(self, index: int, reason: str) -> None:
         with self._lock:
@@ -180,10 +210,7 @@ def _tmdb_records(*, restore_azure: bool = True) -> tuple[list[dict], list[Path]
 def _fetch_record(imdb_id: str, keys: _KeyPool, limiter: _RequestLimiter) -> tuple[str, dict | None]:
     transient_failures = 0
     while True:
-        try:
-            key_index, key = keys.acquire()
-        except RuntimeError:
-            raise
+        key_index, key = keys.acquire()
         limiter.wait()
         try:
             response = _session().get(OMDB_URL, params={"i": imdb_id, "apikey": key}, timeout=REQUEST_TIMEOUT)
@@ -192,19 +219,27 @@ def _fetch_record(imdb_id: str, keys: _KeyPool, limiter: _RequestLimiter) -> tup
             if transient_failures >= 3:
                 LOGGER.error("OMDb transient request error for imdb_id=%s: %s", imdb_id, _safe_request_error(exc))
                 raise
-            time.sleep(min(2**(transient_failures - 1), 4))
+            time.sleep(min(2 ** (transient_failures - 1), 4))
             continue
-        if response.status_code in (401, 429):
-            keys.exhaust(key_index, f"http_{response.status_code}")
-            LOGGER.warning("OMDb key exhausted by HTTP %s; rotating", response.status_code)
-            if response.status_code == 429:
-                time.sleep(2)
+        if response.status_code == 401:
+            keys.exhaust(key_index, "http_401")
+            LOGGER.warning("OMDb key rejected by HTTP 401; rotating")
+            continue
+        if response.status_code == 429:
+            delay = _retry_after_seconds(response.headers.get("Retry-After"), transient_failures)
+            keys.throttle(key_index, delay)
+            transient_failures += 1
+            if transient_failures >= 3:
+                LOGGER.warning("OMDb rate limited (HTTP 429) for imdb_id=%s after retries", imdb_id)
+                raise requests.HTTPError(f"OMDb HTTP 429 for {imdb_id}", response=response)
+            LOGGER.warning("OMDb HTTP 429; cooling down key for %.1fs", delay)
+            time.sleep(delay)
             continue
         if response.status_code in (500, 502, 503, 504):
             transient_failures += 1
             if transient_failures >= 3:
                 response.raise_for_status()
-            time.sleep(min(2**(transient_failures - 1), 4))
+            time.sleep(min(2 ** (transient_failures - 1), 4))
             continue
         response.raise_for_status()
         try:
@@ -244,7 +279,7 @@ def process_omdb_movies_pipeline(run_date: str | None = None, dry_run: bool = Fa
     run_date = validate_run_date(run_date or datetime.now(timezone.utc).date().isoformat())
     started = datetime.now(timezone.utc)
     state_ids = checkpointed_ids("omdb")
-    tmdb_rows, tmdb_files = _tmdb_records(restore_azure=not dry_run)  # local partitions first, Azure restore fallback if absent
+    tmdb_rows, tmdb_files = _tmdb_records(restore_azure=not dry_run)
     if not tmdb_files:
         raise FileNotFoundError("No TMDb detail partitions found locally or in Azure Bronze")
     candidate_by_id = {
@@ -262,7 +297,11 @@ def process_omdb_movies_pipeline(run_date: str | None = None, dry_run: bool = Fa
     not_found: set[str] = set()
     if skipped_path.exists():
         try:
-            not_found = {str(value) for value in json.loads(skipped_path.read_text(encoding="utf-8")).get("not_found_ids", []) if value}
+            not_found = {
+                str(value)
+                for value in json.loads(skipped_path.read_text(encoding="utf-8")).get("not_found_ids", [])
+                if value
+            }
         except (OSError, json.JSONDecodeError, AttributeError):
             LOGGER.exception("Could not read OMDb not-found file %s", skipped_path)
     completed_output_ids = set(records) | not_found
@@ -273,7 +312,6 @@ def process_omdb_movies_pipeline(run_date: str | None = None, dry_run: bool = Fa
         print_dry_run("OMDb", len(candidates), skipped_count)
         return {"source": "omdb", "candidate_count": len(candidates), "skipped_count": skipped_count}
 
-    # Repair state from durable output, never replacing any existing checkpoint IDs.
     if completed_output_ids:
         update_checkpoint("omdb", completed_output_ids)
     pending = [imdb_id for imdb_id in candidate_by_id if imdb_id not in state_ids]
@@ -283,14 +321,13 @@ def process_omdb_movies_pipeline(run_date: str | None = None, dry_run: bool = Fa
     if not pending and not records and not not_found:
         metrics = {"fetched": 0, "already_completed": skipped_count, "failed": 0, "candidates": len(candidates)}
         metrics_path = write_run_metrics(run_date, "omdb", metrics)
-        upload_partitioned(upload_file_to_adls, metrics_path, run_date, "omdb")
+        _optional_upload_to_adls(metrics_path, run_date)
         return {"file_name": None, "total_fetched": 0, "movies": [], "metrics": metrics}
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     limiter = _RequestLimiter()
     pending_ids: list[str] = []
     failed = fetched = 0
-    futures = {}
     with ThreadPoolExecutor(max_workers=max(1, min(2, keys.worker_count)), thread_name_prefix="omdb") as pool:
         futures = {pool.submit(_fetch_record, imdb_id, keys, limiter): imdb_id for imdb_id in pending}
         for future in as_completed(futures):
@@ -315,33 +352,45 @@ def process_omdb_movies_pipeline(run_date: str | None = None, dry_run: bool = Fa
             if completed_successes >= CHECKPOINT_INTERVAL:
                 batch_ids = [item for item in pending_ids if item in records or item in not_found]
                 _save_outputs(output_path, skipped_path, run_date, records, not_found)
-                upload_partitioned(upload_file_to_adls, output_path, run_date, "omdb") if records else None
-                upload_partitioned(upload_file_to_adls, skipped_path, run_date, "omdb") if not_found else None
+                if records:
+                    _optional_upload_to_adls(output_path, run_date)
+                if not_found:
+                    _optional_upload_to_adls(skipped_path, run_date)
                 update_checkpoint("omdb", batch_ids)
                 pending_ids = [item for item in pending_ids if item not in set(batch_ids)]
 
     if pending_ids:
         _save_outputs(output_path, skipped_path, run_date, records, not_found)
         if records:
-            upload_partitioned(upload_file_to_adls, output_path, run_date, "omdb")
+            _optional_upload_to_adls(output_path, run_date)
         if not_found:
-            upload_partitioned(upload_file_to_adls, skipped_path, run_date, "omdb")
+            _optional_upload_to_adls(skipped_path, run_date)
         update_checkpoint("omdb", pending_ids)
     elif records and (not output_path.exists() or len(_load_records(output_path)) != len(records)):
         _save_outputs(output_path, skipped_path, run_date, records, not_found)
-        upload_partitioned(upload_file_to_adls, output_path, run_date, "omdb")
+        _optional_upload_to_adls(output_path, run_date)
 
     completed_at = datetime.now(timezone.utc)
     metrics = {
-        "started_at_utc": started.isoformat(), "completed_at_utc": completed_at.isoformat(),
+        "started_at_utc": started.isoformat(),
+        "completed_at_utc": completed_at.isoformat(),
         "duration_seconds": round((completed_at - started).total_seconds(), 3),
-        "candidates": len(candidates), "already_completed": skipped_count,
-        "fetched": fetched, "not_found": len(not_found), "failed": failed, **keys.metrics(),
+        "candidates": len(candidates),
+        "already_completed": skipped_count,
+        "fetched": fetched,
+        "not_found": len(not_found),
+        "failed": failed,
+        **keys.metrics(),
     }
     metrics_path = write_run_metrics(run_date, "omdb", metrics)
-    upload_partitioned(upload_file_to_adls, metrics_path, run_date, "omdb")
+    _optional_upload_to_adls(metrics_path, run_date)
     LOGGER.info("OMDb extraction completed: %s", metrics, extra={"event": "omdb_extraction_completed", "source": "omdb"})
-    return {"file_name": output_path.name if records else None, "total_fetched": len(records), "movies": list(records.values()), "metrics": metrics}
+    return {
+        "file_name": output_path.name if records else None,
+        "total_fetched": len(records),
+        "movies": list(records.values()),
+        "metrics": metrics,
+    }
 
 
 def extract_omdb(run_date: str | None = None, dry_run: bool = False) -> dict:

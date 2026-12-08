@@ -17,8 +17,7 @@ from pathlib import Path
 
 import requests
 
-from src.utils.azure_storage import upload_file_to_adls
-from src.utils.config import RAW_DATA_DIR, REQUEST_TIMEOUT, TMDB_API_KEY, TMDB_MAX_MOVIES
+from src.utils.config import RAW_DATA_DIR, REQUEST_TIMEOUT, get_tmdb_api_key
 from src.utils.extraction_state import (
     add_run_arguments,
     checkpointed_ids,
@@ -140,6 +139,16 @@ def _load_payload(path: Path, key: str) -> list[dict]:
         return []
 
 
+def _optional_upload_to_adls(path: Path, run_date: str) -> None:
+    """Upload to ADLS only when azure_storage is available and configured."""
+    try:
+        from src.utils.azure_storage import upload_file_to_adls
+    except ImportError:
+        LOGGER.debug("azure_storage unavailable; skipping ADLS upload for %s", path)
+        return
+    upload_partitioned(upload_file_to_adls, path, run_date, "tmdb")
+
+
 def _save_batch(
     run_date: str,
     id_path: Path,
@@ -150,14 +159,14 @@ def _save_batch(
 ) -> None:
     if ids:
         _atomic_json(id_path, {"file_name": f"TMDB Extract - {run_date}", "total_ids": len(ids), "items": ids})
-        upload_partitioned(upload_file_to_adls, id_path, run_date, "tmdb")
+        _optional_upload_to_adls(id_path, run_date)
     if newly_completed and movie_by_id:
         _atomic_json(detail_path, {
             "file_name": f"TMDB Extract - {run_date}",
             "total_fetched": len(movie_by_id),
             "movies": list(movie_by_id.values()),
         })
-        upload_partitioned(upload_file_to_adls, detail_path, run_date, "tmdb")
+        _optional_upload_to_adls(detail_path, run_date)
         # Output is persisted locally and uploaded before its IDs become complete.
         update_checkpoint("tmdb", newly_completed)
 
@@ -180,8 +189,9 @@ def process_tmdb_movies_pipeline(run_date: str | None = None, dry_run: bool = Fa
         skipped = len(candidates & state_ids)
         print_dry_run("TMDb", len(candidates), skipped)
         return {"source": "tmdb", "candidate_count": len(candidates), "skipped_count": skipped}
-    if not TMDB_API_KEY:
-        raise ValueError("TMDB_API_KEY is required")
+
+    api_key = get_tmdb_api_key()
+    max_movies = max(0, int(os.getenv("TMDB_MAX_MOVIES", "2000")))
 
     # Restore Azure Bronze partitions before scanning, but never overwrite local data.
     resolve_source_files("tmdb", "tmdb_movie_ids_*.json")
@@ -218,19 +228,24 @@ def process_tmdb_movies_pipeline(run_date: str | None = None, dry_run: bool = Fa
 
     rate_limiter = _RateLimiter(float(os.getenv("TMDB_MIN_REQUEST_INTERVAL_SECONDS", "0.25")))
     strategies = [("popularity.desc", 0.30), ("vote_count.desc", 0.40), ("revenue.desc", 0.30)]
-    quotas = [int(TMDB_MAX_MOVIES * share) for _, share in strategies]
-    quotas[-1] += TMDB_MAX_MOVIES - sum(quotas)
+    quotas = [int(max_movies * share) for _, share in strategies]
+    quotas[-1] += max_movies - sum(quotas)
     seen = set(state_ids) | set(id_by_key)
     discover_errors = 0
 
     for (sort_by, _), quota in zip(strategies, quotas):
         added, page = 0, 1
-        while added < quota and len(id_by_key) < TMDB_MAX_MOVIES and page <= 500:
+        while added < quota and len(id_by_key) < max_movies and page <= 500:
             try:
                 payload = _get_json(
                     "https://api.themoviedb.org/3/discover/movie",
-                    {"api_key": TMDB_API_KEY, "language": "en-US", "sort_by": sort_by,
-                     "vote_count.gte": 200, "page": page},
+                    {
+                        "api_key": api_key,
+                        "language": "en-US",
+                        "sort_by": sort_by,
+                        "vote_count.gte": 200,
+                        "page": page,
+                    },
                     rate_limiter,
                 )
             except (requests.RequestException, ValueError) as exc:
@@ -247,7 +262,7 @@ def process_tmdb_movies_pipeline(run_date: str | None = None, dry_run: bool = Fa
                     seen.add(key)
                     id_by_key[key] = {"id": movie_id}
                     added += 1
-                    if added >= quota or len(id_by_key) >= TMDB_MAX_MOVIES:
+                    if added >= quota or len(id_by_key) >= max_movies:
                         break
             _atomic_json(id_path, {"file_name": f"TMDB Extract - {run_date}", "total_ids": len(id_by_key), "items": list(id_by_key.values())})
             page += 1
@@ -255,7 +270,7 @@ def process_tmdb_movies_pipeline(run_date: str | None = None, dry_run: bool = Fa
     ids = list(id_by_key.values())
     if ids:
         _atomic_json(id_path, {"file_name": f"TMDB Extract - {run_date}", "total_ids": len(ids), "items": ids})
-        upload_partitioned(upload_file_to_adls, id_path, run_date, "tmdb")
+        _optional_upload_to_adls(id_path, run_date)
 
     pending = [row["id"] for row in ids if str(row["id"]) not in state_ids and str(row["id"]) not in already_output]
     fetched = errors = 0
@@ -265,7 +280,7 @@ def process_tmdb_movies_pipeline(run_date: str | None = None, dry_run: bool = Fa
             pool.submit(
                 _get_json,
                 f"https://api.themoviedb.org/3/movie/{movie_id}",
-                {"api_key": TMDB_API_KEY, "append_to_response": "credits,keywords,release_dates"},
+                {"api_key": api_key, "append_to_response": "credits,keywords,release_dates"},
                 rate_limiter,
             ): movie_id
             for movie_id in pending
@@ -297,19 +312,27 @@ def process_tmdb_movies_pipeline(run_date: str | None = None, dry_run: bool = Fa
             "total_fetched": len(movie_by_id),
             "movies": list(movie_by_id.values()),
         })
-        upload_partitioned(upload_file_to_adls, detail_path, run_date, "tmdb")
+        _optional_upload_to_adls(detail_path, run_date)
 
     completed_at = datetime.now(timezone.utc)
     metrics = {
-        "started_at_utc": started.isoformat(), "completed_at_utc": completed_at.isoformat(),
+        "started_at_utc": started.isoformat(),
+        "completed_at_utc": completed_at.isoformat(),
         "duration_seconds": round((completed_at - started).total_seconds(), 3),
-        "discovered_candidates": len(ids), "already_completed": len(already_output),
-        "fetched": fetched, "failed": errors + discover_errors,
+        "discovered_candidates": len(ids),
+        "already_completed": len(already_output),
+        "fetched": fetched,
+        "failed": errors + discover_errors,
     }
     metrics_path = write_run_metrics(run_date, "tmdb", metrics)
-    upload_partitioned(upload_file_to_adls, metrics_path, run_date, "tmdb")
+    _optional_upload_to_adls(metrics_path, run_date)
     LOGGER.info("TMDb extraction completed: %s", metrics, extra={"event": "tmdb_extraction_completed", "source": "tmdb"})
-    return {"file_name": detail_path.name if detail_path.exists() else None, "total_fetched": len(movie_by_id), "movies": list(movie_by_id.values()), "metrics": metrics}
+    return {
+        "file_name": detail_path.name if detail_path.exists() else None,
+        "total_fetched": len(movie_by_id),
+        "movies": list(movie_by_id.values()),
+        "metrics": metrics,
+    }
 
 
 def extract_tmdb(run_date: str | None = None, dry_run: bool = False) -> dict:

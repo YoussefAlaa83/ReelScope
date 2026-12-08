@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -16,14 +16,17 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from src.utils.azure_storage import download_blob_to_local, list_blobs
 from src.utils.config import CHECKPOINT_DIR, EXTRACTION_STATE_PATH, OMDB_DAILY_USAGE_PATH, RAW_DATA_DIR
 
 _RUN_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def add_run_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--run-date", default=datetime.now(timezone.utc).date().isoformat(), help="Output partition date (YYYY-MM-DD)")
+    parser.add_argument(
+        "--run-date",
+        default=datetime.now(timezone.utc).date().isoformat(),
+        help="Output partition date (YYYY-MM-DD)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Count candidates without API calls or writes")
 
 
@@ -36,12 +39,19 @@ def validate_run_date(value: str) -> str:
         raise ValueError(f"Invalid run date {value!r}; expected YYYY-MM-DD") from exc
 
 
+def _default_state() -> dict[str, Any]:
+    return {"version": 1, "sources": {"tmdb": [], "omdb": [], "bom": []}}
+
+
 def load_state() -> dict[str, Any]:
     """Read state without changing it; unknown top-level data is preserved."""
     if not EXTRACTION_STATE_PATH.exists():
-        return {"version": 1, "sources": {"tmdb": [], "omdb": [], "bom": []}}
+        return _default_state()
     try:
-        state = json.loads(EXTRACTION_STATE_PATH.read_text(encoding="utf-8"))
+        raw_text = EXTRACTION_STATE_PATH.read_text(encoding="utf-8")
+        if not raw_text.strip():
+            raise RuntimeError(f"Extraction state file is empty: {EXTRACTION_STATE_PATH}")
+        state = json.loads(raw_text)
     except (OSError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"Invalid extraction state file: {EXTRACTION_STATE_PATH}") from exc
     if not isinstance(state, dict) or not isinstance(state.get("sources"), dict):
@@ -107,6 +117,16 @@ def _advisory_lock(path: Path):
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def ensure_state_initialized() -> dict[str, Any]:
+    """Safely initialize extraction_state.json if missing without overwriting existing state."""
+    with _advisory_lock(_lock_path(EXTRACTION_STATE_PATH)):
+        if not EXTRACTION_STATE_PATH.exists():
+            state = _default_state()
+            _atomic_json(EXTRACTION_STATE_PATH, state)
+            return state
+        return load_state()
+
+
 def update_checkpoint(source: str, ids: Iterable[str | int]) -> None:
     """Atomically union completed IDs, never removing existing source entries."""
     if source not in {"tmdb", "omdb", "bom"}:
@@ -117,7 +137,6 @@ def update_checkpoint(source: str, ids: Iterable[str | int]) -> None:
         existing = sources.get(source, [])
         if not isinstance(existing, list):
             raise ValueError(f"Checkpoint source {source!r} must be a list")
-        # Keep the original list and its order intact; append only unseen IDs.
         merged = list(existing)
         seen = {str(value).strip() for value in existing if str(value).strip()}
         for value in ids:
@@ -163,7 +182,7 @@ def partition_dir(run_date: str, *, create: bool = True) -> Path:
 
 
 def resolve_source_files(source: str, pattern: str, *, restore_azure: bool = True) -> list[Path]:
-    """Return all local matching partitions, restoring missing Bronze blobs.
+    """Return all local matching partitions, restoring missing Bronze blobs when Azure is configured.
 
     New blobs use ``YYYY-MM-DD/raw/<source>/...``; legacy blobs under
     ``raw/<source>/...`` are restored to the raw root. Existing local files
@@ -171,22 +190,29 @@ def resolve_source_files(source: str, pattern: str, *, restore_azure: bool = Tru
     """
     local = {path.resolve() for path in RAW_DATA_DIR.rglob(pattern) if path.is_file()}
     if restore_azure:
-        for blob in list_blobs(""):
-            basename = blob.name.rsplit("/", 1)[-1]
-            if not fnmatch.fnmatch(basename, pattern):
-                continue
-            segments = blob.name.split("/")
-            if f"raw/{source}" not in "/".join(segments):
-                continue
-            if len(segments) >= 4 and _RUN_DATE.fullmatch(segments[0]) and segments[1:3] == ["raw", source]:
-                target = RAW_DATA_DIR / segments[0] / basename
-            else:
-                target = RAW_DATA_DIR / basename
-            target_resolved = target.resolve()
-            if target_resolved in local or target.exists():
-                continue
-            if download_blob_to_local(blob.name, target):
-                local.add(target_resolved)
+        try:
+            from src.utils.azure_storage import download_blob_to_local, list_blobs
+        except ImportError:
+            list_blobs = None
+            download_blob_to_local = None
+
+        if list_blobs is not None and download_blob_to_local is not None:
+            for blob in list_blobs(""):
+                basename = blob.name.rsplit("/", 1)[-1]
+                if not fnmatch.fnmatch(basename, pattern):
+                    continue
+                segments = blob.name.split("/")
+                if f"raw/{source}" not in "/".join(segments):
+                    continue
+                if len(segments) >= 4 and _RUN_DATE.fullmatch(segments[0]) and segments[1:3] == ["raw", source]:
+                    target = RAW_DATA_DIR / segments[0] / basename
+                else:
+                    target = RAW_DATA_DIR / basename
+                target_resolved = target.resolve()
+                if target_resolved in local or target.exists():
+                    continue
+                if download_blob_to_local(blob.name, target):
+                    local.add(target_resolved)
     return sorted((Path(path) for path in local), key=lambda path: (str(path.parent), path.name))
 
 
@@ -197,19 +223,20 @@ def upload_partitioned(upload: Callable, path: Path, run_date: str, source: str)
 def write_run_metrics(run_date: str, source: str, metrics: dict[str, Any]) -> Path:
     """Merge one source's metrics into the date's run_metrics.json atomically."""
     path = partition_dir(run_date) / "run_metrics.json"
-    current: dict[str, Any] = {}
-    if path.exists():
-        try:
-            current = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            current = {}
-    current.setdefault("run_date", validate_run_date(run_date))
-    current.setdefault("sources", {})
-    current["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
-    current["sources"][source] = metrics
-    _atomic_json(path, current)
+    with _advisory_lock(_lock_path(path)):
+        current: dict[str, Any] = {}
+        if path.exists():
+            try:
+                current = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                current = {}
+        current.setdefault("run_date", validate_run_date(run_date))
+        current.setdefault("sources", {})
+        current["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
+        current["sources"][source] = metrics
+        _atomic_json(path, current)
     return path
 
 
 def print_dry_run(source: str, candidates: int, skipped: int) -> None:
-    print(f"{source} dry-run: candidates={candidates}, checkpointed/skipped={skipped}, new={max(candidates-skipped, 0)}")
+    print(f"{source} dry-run: candidates={candidates}, checkpointed/skipped={skipped}, new={max(candidates - skipped, 0)}")
