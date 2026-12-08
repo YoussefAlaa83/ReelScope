@@ -17,8 +17,6 @@ from src.utils.config import DATA_DIR, RAW_DATA_DIR
 PROCESSED_DIR = DATA_DIR / "processed"
 LOGGER = logging.getLogger(__name__)
 
-# Explicit Parquet contract for every Silver table. Keep this aligned with the
-# table projections below and with TABLE_KEYS in the Gold loader.
 SILVER_OUTPUT_SCHEMA = {
     "dim_date": {
         "date_key": "bigint",
@@ -120,6 +118,27 @@ def _arrow_schema(table_name):
     ])
 
 
+def _resolve_azure_account_credentials():
+    account = os.getenv("AZURE_STORAGE_ACCOUNT_NAME", "").strip()
+    account_key = os.getenv("AZURE_STORAGE_ACCOUNT_KEY", "").strip()
+    if account and account_key:
+        return account, account_key
+
+    conn_str = os.getenv("AZURE_STORAGE_CONNECTION_STRING", "").strip()
+    if conn_str:
+        parts = {}
+        for segment in conn_str.split(";"):
+            if "=" in segment:
+                k, v = segment.split("=", 1)
+                parts[k.strip()] = v.strip()
+        acc = account or parts.get("AccountName", "").strip()
+        key = account_key or parts.get("AccountKey", "").strip()
+        if acc and key:
+            return acc, key
+
+    return account or "reelscopedatalake2026", ""
+
+
 def enforce_silver_schema(tables):
     """Validate each output projection and cast it to the Silver type contract."""
     missing_tables = set(SILVER_OUTPUT_SCHEMA) - set(tables)
@@ -170,8 +189,8 @@ def download_bronze_files(spark, local_only=False):
     }
     RAW_DATA_DIR.mkdir(parents=True, exist_ok=True)
     resolved = {}
-    account = os.getenv("AZURE_STORAGE_ACCOUNT_NAME", "reelscopedatalake2026").strip()
-    use_adls = (not local_only) and bool(os.getenv("AZURE_STORAGE_ACCOUNT_KEY", "").strip())
+    account, account_key = _resolve_azure_account_credentials()
+    use_adls = (not local_only) and bool(account and account_key)
     jvm = spark._jvm
     hadoop_conf = spark._jsc.hadoopConfiguration()
     bronze_files = None
@@ -194,9 +213,6 @@ def download_bronze_files(spark, local_only=False):
                 )
             resolved[pattern] = [str(path) for path in local_matches]
             continue
-
-        if not account:
-            raise ValueError("AZURE_STORAGE_ACCOUNT_NAME must be set to read Bronze data from ADLS")
 
         if bronze_files is None:
             root_uri = f"abfss://bronze@{account}.dfs.core.windows.net/"
@@ -242,11 +258,14 @@ def _read_latest_partition_records(spark, paths, id_column):
     frame = (
         spark.read.option("multiLine", True)
         .json(paths)
-        .select(F.explode("movies").alias("m"), F.input_file_name().alias("_source_path"))
+        .select(
+            F.explode("movies").alias("m"),
+            F.input_file_name().alias("_source_path"),
+        )
         .select(
             "m.*",
-            F.regexp_extract("_source_path", r"/(\d{4}-\d{2}-\d{2})/", 1).alias("_partition_date"),
-            "_source_path",
+            F.regexp_extract(F.col("_source_path"), r"[/\\](\d{4}-\d{2}-\d{2})[/\\]", 1).alias("_partition_date"),
+            F.col("_source_path").alias("_source_path"),
         )
     )
     if id_column not in frame.columns:
@@ -270,9 +289,8 @@ def _read_latest_partition_records(spark, paths, id_column):
 
 
 def get_spark(local_only=False):
-    """Start Spark locally by default; configure ABFS only for remote fallback."""
-    account = os.getenv("AZURE_STORAGE_ACCOUNT_NAME", "").strip()
-    account_key = os.getenv("AZURE_STORAGE_ACCOUNT_KEY", "").strip()
+    """Start Spark using cluster/env master by default; configure ABFS only when credentials exist."""
+    account, account_key = _resolve_azure_account_credentials()
     master = "local[*]" if local_only else os.getenv("SPARK_MASTER_URL", "local[*]").strip()
     builder = (
         SparkSession.builder
@@ -606,8 +624,8 @@ def build_fact(movies, omdb, bom):
         international.alias("international_revenue"),
         worldwide.alias("worldwide_revenue"),
         "opening_weekend",
-        "oscar_wins",
-        "total_wins",
+        oscar_wins.alias("oscar_wins"),
+        total_wins.alias("total_wins"),
         "nominations_count",
         (oscar_wins > 0).alias("has_oscar_win"),
         budget_tier.alias("budget_tier"),
@@ -680,14 +698,13 @@ def check_integrity(tables):
 
 
 def write_silver(tables, upload=True, run_date=None):
-    """Write single-file Parquet tables locally and optionally upload to ADLS Silver."""
+    """Write flat Parquet tables locally and optionally upload to ADLS Silver."""
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
     dated_dir = PROCESSED_DIR / run_date if run_date else None
     if dated_dir is not None:
         dated_dir.mkdir(parents=True, exist_ok=True)
 
-    account = os.getenv("AZURE_STORAGE_ACCOUNT_NAME", "reelscopedatalake2026").strip()
-    account_key = os.getenv("AZURE_STORAGE_ACCOUNT_KEY", "").strip()
+    account, account_key = _resolve_azure_account_credentials()
     use_adls = bool(upload and account and account_key)
     prefix = os.getenv("SILVER_OUTPUT_PREFIX", "").strip().strip("/")
     output_root = f"{prefix}/" if prefix else ""
