@@ -1,16 +1,16 @@
 # ReelScope — See Beyond the Screen
 
-### End-to-End Movie Box Office, Ratings & Metadata Data Engineering Pipeline
+End-to-End Movie Box Office, Ratings & Metadata Data Engineering Pipeline
 
-**Prepared by:** Youssef Alaa | **Program:** Digital Egypt Pioneers Initiative (DEPI) — Round 5 | Microsoft Data Engineering Track | **Warehouse:** `ReelScope_DW` (SQL Server Express) | **Orchestrator:** Apache Airflow (Docker)
+**Prepared by:** Youssef Alaa | **Program:** Digital Egypt Pioneers Initiative (DEPI) — Round 5 | Microsoft Data Engineering Track | **Warehouse:** `ReelScope_DW` (`YOUSSEF\SQLEXPRESS`) | **Orchestrator:** Apache Airflow (Docker)
 
 ---
 
 ## 1. Executive Overview
 
-Cinema performance is recorded across metadata catalogs, critic and audience rating aggregators, and box-office trackers. Each source uses different identifiers, fields, and coverage, leaving analysts to reconcile incomplete datasets before answering a deceptively simple question: *Do big budgets guarantee higher ROI, or do critical acclaim and Oscar wins drive sustainable box-office returns?*
+Box-office trackers, critic and audience rating services, and movie catalogs each describe films with different identifiers, fields, and coverage. That fragmentation makes it difficult to connect financial performance to ratings, awards, and film metadata. ReelScope unifies TMDb, OMDb, and Box Office Mojo records around IMDb IDs, then organizes them in a Star Schema warehouse for consistent analysis.
 
-ReelScope brings TMDb, OMDb, and Box Office Mojo records together around IMDb identifiers, then organizes the results into a consistent analytical Star Schema. The current project baseline is **6,624 verified movies** in `dbo.fact_movies` in `ReelScope_DW` on `YOUSSEF\SQLEXPRESS`. Airflow coordinates extraction, Spark builds and validates the Silver layer, and SQL Server Express provides the Gold warehouse for reporting and analysis.
+The verified warehouse baseline is **6,824 movies** in `dbo.fact_movies` in `ReelScope_DW` on `YOUSSEF\SQLEXPRESS`, configured for port `14330`. Incremental extraction checkpoints have grown to **8,625 TMDb**, **8,624 OMDb**, and **8,625 BOM** outcomes. The December 7, 2026 batch scaled the warehouse incrementally to approximately **8,824 movies**. Airflow coordinates extraction and loading, Spark builds and validates Silver data, and SQL Server Express serves the Gold warehouse.
 
 The warehouse supports questions such as:
 
@@ -24,32 +24,15 @@ The primary consumers are data analysts, BI developers, and project stakeholders
 
 ## 2. System Architecture & Medallion Design
 
-```mermaid
-flowchart TD
-    SOURCES[TMDb API · OMDb API · Box Office Mojo]
-    BRONZE[Bronze · date-partitioned JSON and checkpoints]
-    SPARK[Apache Spark · clean_and_transform.py]
-    SILVER[Silver · canonical Parquet and dated snapshots]
-    QUALITY[Silver quality report]
-    STAGING[stg.* · NVARCHAR(4000)]
-    MERGE[Validated idempotent SQL MERGE]
-    GOLD[dbo.* · ReelScope_DW]
-    AUDIT[dbo.etl_load_audit]
-    VIEWS[Four analytical views]
-    BI[Analytical and BI consumers]
+**End-to-end flow:** TMDb, OMDb, and Box Office Mojo -> Bronze JSON and checkpoints -> Spark transformation and quality checks -> Silver Parquet -> SQL Server staging (`stg.*`) -> validated, idempotent `MERGE` -> Gold (`dbo.*`) -> four analytical views -> BI consumers. The Gold warehouse is `ReelScope_DW` on `YOUSSEF\SQLEXPRESS` (TCP port `14330`).
 
-    SOURCES --> BRONZE --> SPARK --> SILVER --> STAGING --> MERGE --> GOLD --> VIEWS --> BI
-    SPARK --> QUALITY
-    MERGE --> AUDIT
-```
+The Airflow DAG `reelscope_end_to_end_etl` coordinates this pipeline. Optional Azure Blob/ADLS configuration supports Bronze upload, restore, and transform input fallback; local files and SQL Server Express remain the active pipeline and Gold target.
 
-The Airflow DAG `reelscope_end_to_end_etl` coordinates this local-file pipeline. Optional Azure Blob/ADLS configuration supports Bronze upload, restore, and transform input fallback; the active Gold target is SQL Server Express in `ReelScope_DW`.
-
-| Layer | Responsibility | Durable output |
+| Medallion layer | Processing responsibility | Durable output and warehouse location |
 |---|---|---|
 | **Bronze** | Preserve source responses and extraction progress so work can resume. | `data/raw/YYYY-MM-DD/*.json`, `data/checkpoints/extraction_state.json`, and OMDb quota state. |
 | **Silver** | Normalize source data, derive measures, enforce table schemas, and validate keys and relationships. | `data/processed/*.parquet`, optional `data/processed/YYYY-MM-DD/` snapshots, and `silver_quality_report.json`. |
-| **Gold** | Validate staged records and maintain typed warehouse tables with auditable upserts. | `stg.*`, `dbo.*`, and `dbo.etl_load_audit` in `ReelScope_DW`. |
+| **Gold** | Validate staging rows, then incrementally merge typed dimensions, facts, and bridges. | `stg.*`, `dbo.*`, `dbo.etl_load_audit`, and four views: `vw_financial_by_year`, `vw_genre_performance`, `vw_distributor_summary`, `vw_oscar_impact` in `ReelScope_DW` on `YOUSSEF\SQLEXPRESS` (port `14330`). |
 
 ## 3. Data Ingestion Layer (Bronze)
 
@@ -107,53 +90,7 @@ Before export, integrity checks cover fact and dimension primary keys, all bridg
 
 The active warehouse is SQL Server Express database `ReelScope_DW`, created and populated by `src/load/load_to_sqlserver.py` using `sql/create_dwh_schema.sql`.
 
-```mermaid
-erDiagram
-    dim_date ||--o{ fact_movies : release_date
-    dim_distributor ||--o{ fact_movies : distributor
-    fact_movies ||--o{ bridge_movie_genre : movie
-    dim_genre ||--o{ bridge_movie_genre : genre
-    fact_movies ||--o{ bridge_movie_company : movie
-    dim_production_company ||--o{ bridge_movie_company : company
-    fact_movies ||--o{ bridge_movie_cast_crew : movie
-    dim_person ||--o{ bridge_movie_cast_crew : person
-
-    dim_date {
-        BIGINT date_key PK
-    }
-    dim_distributor {
-        BIGINT distributor_key PK
-    }
-    dim_genre {
-        BIGINT genre_id PK
-    }
-    dim_production_company {
-        BIGINT company_id PK
-    }
-    dim_person {
-        BIGINT person_id PK
-    }
-    fact_movies {
-        NVARCHAR imdb_id PK
-        BIGINT release_date_key FK
-        BIGINT distributor_key FK
-    }
-    bridge_movie_genre {
-        NVARCHAR imdb_id PK, FK
-        BIGINT genre_id PK, FK
-    }
-    bridge_movie_company {
-        NVARCHAR imdb_id PK, FK
-        BIGINT company_id PK, FK
-    }
-    bridge_movie_cast_crew {
-        NVARCHAR imdb_id PK, FK
-        BIGINT person_id PK, FK
-        NVARCHAR role PK
-    }
-```
-
-The fact table is keyed by IMDb ID. Its date and distributor keys connect to shared dimensions, while bridge tables represent movie-to-genre, movie-to-company, and movie-to-person role relationships. The diagram shows only primary and foreign keys; the complete typed contract follows.
+The fact table is keyed by `imdb_id`; `release_date_key` and `distributor_key` connect it to the date and distributor dimensions. The three composite-key bridges link movies to genres, production companies, and people. The cast/crew bridge includes `role`, and all relationships are enforced with foreign keys. The tables below summarize the SQL Server contract defined in `sql/create_dwh_schema.sql`.
 
 ### Warehouse data dictionary
 

@@ -45,7 +45,6 @@ def _validate_pipeline_environment() -> None:
     try:
         with pyodbc.connect(connection_string, timeout=5) as connection:
             cursor = connection.cursor()
-            cursor.timeout = 5
             cursor.execute("SELECT 1")
             if cursor.fetchone()[0] != 1:
                 raise RuntimeError("SQL Server preflight SELECT 1 returned an unexpected result")
@@ -71,6 +70,11 @@ default_args = {
     "depends_on_past": False,
 }
 
+# DagRun.start_date is shared by scheduled/manual tasks; TZ configures local conversion.
+RUN_DATE_TEMPLATE = (
+    "{{ dag_run.start_date.astimezone().strftime('%Y-%m-%d') }}"
+)
+
 
 with DAG(
     dag_id="reelscope_end_to_end_etl",
@@ -93,7 +97,10 @@ with DAG(
     extract_env = {"PYTHONPATH": "/opt/airflow"}
     extract_tmdb = BashOperator(
         task_id="extract_tmdb",
-        bash_command="python /opt/airflow/src/extract/tmdb_extractor.py --run-date {{ macros.datetime.now().strftime('%Y-%m-%d') }}",
+        bash_command=(
+            "python /opt/airflow/src/extract/tmdb_extractor.py "
+            f"--run-date {RUN_DATE_TEMPLATE}"
+        ),
         cwd="/opt/airflow",
         env=extract_env,
         append_env=True,
@@ -101,7 +108,10 @@ with DAG(
     )
     extract_omdb = BashOperator(
         task_id="extract_omdb",
-        bash_command="python /opt/airflow/src/extract/omdb_extractor.py --run-date {{ macros.datetime.now().strftime('%Y-%m-%d') }}",
+        bash_command=(
+            "python /opt/airflow/src/extract/omdb_extractor.py "
+            f"--run-date {RUN_DATE_TEMPLATE}"
+        ),
         cwd="/opt/airflow",
         env=extract_env,
         append_env=True,
@@ -109,7 +119,10 @@ with DAG(
     )
     extract_bom = BashOperator(
         task_id="extract_bom",
-        bash_command="python /opt/airflow/src/extract/bom_extractor.py --run-date {{ macros.datetime.now().strftime('%Y-%m-%d') }}",
+        bash_command=(
+            "python /opt/airflow/src/extract/bom_extractor.py "
+            f"--run-date {RUN_DATE_TEMPLATE}"
+        ),
         cwd="/opt/airflow",
         env=extract_env,
         append_env=True,
@@ -126,7 +139,7 @@ with DAG(
             "/opt/spark/bin/spark-submit "
             "--master spark://spark-master:7077 "
             "/opt/spark/work-dir/src/transform/clean_and_transform.py "
-            "--run-date {{ macros.datetime.now().strftime('%Y-%m-%d') }}"
+            f"--run-date {RUN_DATE_TEMPLATE}"
         ),
         cwd="/opt/airflow",
     )

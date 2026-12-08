@@ -5,17 +5,16 @@ x-airflow-common: &airflow-common
   image: reelscope-airflow:2.10.4
   env_file:
     - .env
-  environment:
+  environment: &airflow-environment
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
     AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: "Africa/Cairo"
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER:?Set AIRFLOW_DB_USER in .env}:${AIRFLOW_DB_PASSWORD:?Set AIRFLOW_DB_PASSWORD in .env}@postgres-airflow:5432/${AIRFLOW_DB_NAME:-airflow}
     PYTHONPATH: /opt/airflow
+    TZ: "Africa/Cairo"
     PYTHONUNBUFFERED: "1"
-    # Containers reach the Windows host through Docker Desktop DNS. SQL auth is
-    # the default for Linux containers; set SQLSERVER_DOCKER_TRUSTED_CONNECTION=true
-    # only when a working Kerberos/Integrated Authentication setup is available.
     SQLSERVER_HOST: ${SQLSERVER_DOCKER_HOST:-host.docker.internal}
-    SQLSERVER_PORT: ${SQLSERVER_PORT:-}
+    SQLSERVER_PORT: ${SQLSERVER_PORT:-14330}
     SQLSERVER_DATABASE: ${SQLSERVER_DATABASE:-ReelScope_DW}
     SQLSERVER_TRUSTED_CONNECTION: ${SQLSERVER_DOCKER_TRUSTED_CONNECTION:-false}
     SQLSERVER_ODBC_DRIVER: ${SQLSERVER_ODBC_DRIVER:-auto}
@@ -54,6 +53,7 @@ services:
         -Dspark.jars.ivy=/tmp/.ivy2
         -Dsun.net.client.defaultConnectTimeout=60000
         -Dsun.net.client.defaultReadTimeout=60000
+    environment_files_note: []
     env_file:
       - .env
     working_dir: /opt/spark/work-dir
@@ -115,6 +115,7 @@ services:
     <<: *airflow-common
     container_name: reelscope-airflow-init
     environment:
+      <<: *airflow-environment
       AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER:-admin}
     depends_on:
       postgres-airflow:
@@ -129,7 +130,13 @@ services:
         if airflow users list --output json | python -c 'import json,os,sys; users=json.load(sys.stdin); username=os.environ.get("AIRFLOW_ADMIN_USER", "admin"); sys.exit(not any(user.get("username") == username for user in users))'; then
           echo "Airflow admin user already exists"
         else
-          airflow users create --username "${AIRFLOW_ADMIN_USER:-admin}" --password "${AIRFLOW_ADMIN_PASSWORD:?Set AIRFLOW_ADMIN_PASSWORD in .env}" --firstname Admin --lastname User --role Admin --email admin@example.com
+          airflow users create \
+            --username "${AIRFLOW_ADMIN_USER:-admin}" \
+            --password "${AIRFLOW_ADMIN_PASSWORD:?Set AIRFLOW_ADMIN_PASSWORD in .env}" \
+            --firstname Admin \
+            --lastname User \
+            --role Admin \
+            --email "${AIRFLOW_ADMIN_EMAIL:-admin@example.com}"
         fi
 
   airflow-webserver:

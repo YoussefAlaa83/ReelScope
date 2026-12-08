@@ -20,28 +20,66 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = PROJECT_ROOT / ".env"
 load_dotenv(ENV_FILE, override=False)
 
-# Extractor settings are parsed once here so every entry point uses the same values.
-TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
-TMDB_ACCESS_TOKEN = os.getenv("TMDB_ACCESS_TOKEN", "").strip()
-TMDB_MAX_MOVIES = int(os.getenv("TMDB_MAX_MOVIES", "2000"))
-OMDB_API_KEYS = [
-    key.strip()
-    for key in (os.getenv("OMDB_API_KEYS") or os.getenv("OMDB_API_KEY", "")).split(",")
-    if key.strip()
-]
-REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "15"))
-AZURE_STORAGE_CONNECTION_STRING = os.getenv("AZURE_STORAGE_CONNECTION_STRING", "").strip()
-AZURE_CONTAINER_BRONZE = os.getenv("AZURE_CONTAINER_BRONZE", "bronze").strip() or "bronze"
-AZURE_CONTAINER_SILVER = os.getenv("AZURE_CONTAINER_SILVER", "silver").strip() or "silver"
-AZURE_CONTAINER_GOLD = os.getenv("AZURE_CONTAINER_GOLD", "gold").strip() or "gold"
-
 DATA_DIR = PROJECT_ROOT / "data"
 RAW_DATA_DIR = DATA_DIR / "raw"
 CHECKPOINT_DIR = DATA_DIR / "checkpoints"
 EXTRACTION_STATE_PATH = CHECKPOINT_DIR / "extraction_state.json"
 OMDB_DAILY_USAGE_PATH = CHECKPOINT_DIR / "omdb_daily_usage.json"
-RAW_DATA_DIR.mkdir(parents=True, exist_ok=True)
-CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def ensure_runtime_dirs() -> None:
+    """Create raw and checkpoint directories on demand when writing/running."""
+    RAW_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _split_csv_env(name: str) -> list[str]:
+    raw = os.getenv(name, "")
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def get_tmdb_api_key() -> str:
+    """Return the validated TMDb API key without requiring unrelated DWH settings."""
+    value = os.getenv("TMDB_API_KEY", "").strip()
+    if not value:
+        raise ValueError("Missing required environment variable: TMDB_API_KEY")
+    if value.lower().startswith(("your_", "replace_with_")):
+        raise ValueError("TMDB_API_KEY still contains an example placeholder")
+    return value
+
+
+def get_tmdb_max_movies(default: int = 2000) -> int:
+    """Return the configured maximum number of TMDb candidate movies."""
+    raw = os.getenv("TMDB_MAX_MOVIES", str(default)).strip()
+    try:
+        limit = int(raw)
+    except ValueError as exc:
+        raise ValueError("TMDB_MAX_MOVIES must be a non-negative integer") from exc
+    if limit < 0:
+        raise ValueError("TMDB_MAX_MOVIES must be a non-negative integer")
+    return limit
+
+
+def get_request_timeout(default: int = 15) -> int:
+    """Return the HTTP request timeout in seconds."""
+    raw = os.getenv("REQUEST_TIMEOUT", str(default)).strip()
+    try:
+        timeout = int(raw)
+    except ValueError as exc:
+        raise ValueError("REQUEST_TIMEOUT must be a positive integer") from exc
+    if timeout <= 0:
+        raise ValueError("REQUEST_TIMEOUT must be a positive integer")
+    return timeout
+
+
+def get_omdb_api_keys() -> list[str]:
+    """Load and validate OMDb API keys from OMDB_API_KEYS or legacy OMDB_API_KEY."""
+    keys = _split_csv_env("OMDB_API_KEYS") or _split_csv_env("OMDB_API_KEY")
+    if not keys:
+        raise ValueError("OMDB_API_KEYS (or OMDB_API_KEY) is missing in .env")
+    if any(key.lower().startswith(("your_", "replace_with_")) for key in keys):
+        raise ValueError("OMDB_API_KEYS contains an example placeholder")
+    return keys
 
 
 class JsonFormatter(logging.Formatter):
@@ -63,17 +101,21 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False)
 
 
-def configure_logging(level: str | None = None) -> None:
-    """Configure root logging with JSON output; safe to call more than once."""
+def configure_logging(level: str | None = None, *, force: bool = False) -> None:
+    """Configure root logging with JSON output; idempotent unless force=True."""
     root_logger = logging.getLogger()
-    if root_logger.handlers:
+    if root_logger.handlers and not force:
         return
     configured_level = (level or os.getenv("LOG_LEVEL", "INFO")).upper()
     numeric_level = getattr(logging, configured_level, None)
     if not isinstance(numeric_level, int):
-        raise ValueError(f"Invalid LOG_LEVEL {configured_level!r}; use DEBUG, INFO, WARNING, ERROR, or CRITICAL")
+        raise ValueError(
+            f"Invalid LOG_LEVEL {configured_level!r}; use DEBUG, INFO, WARNING, ERROR, or CRITICAL"
+        )
     handler = logging.StreamHandler()
     handler.setFormatter(JsonFormatter())
+    if force:
+        root_logger.handlers.clear()
     root_logger.addHandler(handler)
     root_logger.setLevel(numeric_level)
 
@@ -85,6 +127,7 @@ class Settings:
     tmdb_api_key: str
     omdb_api_keys: tuple[str, ...]
     db_server: str
+    db_port: int | None
     db_name: str
     db_driver: str
     db_user: str | None
@@ -93,23 +136,6 @@ class Settings:
     project_root: Path = PROJECT_ROOT
     data_dir: Path = DATA_DIR
     raw_data_dir: Path = RAW_DATA_DIR
-
-
-def _required(name: str) -> str:
-    value = os.getenv(name, "").strip()
-    if not value:
-        raise ValueError(f"Missing required environment variable: {name}")
-    return value
-
-
-def get_tmdb_api_key() -> str:
-    """Return the validated TMDb API key without requiring unrelated DWH settings."""
-    value = TMDB_API_KEY
-    if not value:
-        raise ValueError("Missing required environment variable: TMDB_API_KEY")
-    if value.lower().startswith(("your_", "replace_with_")):
-        raise ValueError("TMDB_API_KEY still contains an example placeholder")
-    return value
 
 
 def _boolean_value(name: str, value: str) -> bool:
@@ -139,15 +165,8 @@ def load_settings() -> Settings:
     supplied. SQLSERVER_* settings take precedence over legacy DB_* names;
     Windows Trusted Connection defaults on without a complete credential pair.
     """
-    tmdb_api_key = _required("TMDB_API_KEY")
-    if tmdb_api_key.lower().startswith(("your_", "replace_with_")):
-        raise ValueError("TMDB_API_KEY still contains an example placeholder")
-
-    omdb_api_keys = tuple(OMDB_API_KEYS)
-    if not omdb_api_keys:
-        raise ValueError("OMDB_API_KEYS (or OMDB_API_KEY) must contain at least one comma-separated API key")
-    if any(key.lower().startswith(("your_", "replace_with_")) for key in omdb_api_keys):
-        raise ValueError("OMDB_API_KEYS contains an example placeholder")
+    tmdb_api_key = get_tmdb_api_key()
+    omdb_api_keys = tuple(get_omdb_api_keys())
 
     db_user = (
         os.getenv("SQLSERVER_USER", "").strip()
@@ -185,10 +204,27 @@ def load_settings() -> Settings:
             "(or legacy DB_USER and DB_PASSWORD)"
         )
 
+    db_server = _setting_with_fallback("SQLSERVER_HOST", "DB_SERVER", "Youssef\\SQLEXPRESS")
+    raw_db_port = os.getenv("SQLSERVER_PORT", "").strip()
+    db_port = None
+    if raw_db_port:
+        try:
+            db_port = int(raw_db_port)
+        except ValueError as exc:
+            raise ValueError("SQLSERVER_PORT must be an integer from 1 to 65535") from exc
+        if not 1 <= db_port <= 65535:
+            raise ValueError("SQLSERVER_PORT must be an integer from 1 to 65535")
+        if "\\" in db_server or "," in db_server:
+            raise ValueError(
+                "Set SQLSERVER_PORT with a host name only; do not combine it "
+                "with a SQL Server instance name or existing port"
+            )
+
     return Settings(
         tmdb_api_key=tmdb_api_key,
         omdb_api_keys=omdb_api_keys,
-        db_server=_setting_with_fallback("SQLSERVER_HOST", "DB_SERVER", "Youssef\\SQLEXPRESS"),
+        db_server=db_server,
+        db_port=db_port,
         db_name=_setting_with_fallback("SQLSERVER_DATABASE", "DB_NAME", "ReelScope_DW"),
         db_driver=_setting_with_fallback("SQLSERVER_ODBC_DRIVER", "DB_DRIVER", "auto"),
         db_user=db_user,
@@ -196,11 +232,5 @@ def load_settings() -> Settings:
         db_trusted_connection=trusted,
     )
 
-def get_omdb_api_keys() -> list[str]:
-    """Load and validate comma-separated OMDb API keys from environment."""
-    keys = list(OMDB_API_KEYS)
-    if not keys:
-        raise ValueError("OMDB_API_KEYS (or OMDB_API_KEY) is missing in .env")
-    return keys
 
 configure_logging()

@@ -21,7 +21,6 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from src.utils.config import RAW_DATA_DIR, REQUEST_TIMEOUT
-from src.utils.azure_storage import upload_file_to_adls
 from src.utils.extraction_state import (
     add_run_arguments,
     checkpointed_ids,
@@ -114,8 +113,10 @@ def _read_json(path: Path, key: str) -> list[Any]:
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-    with temp.open("w", encoding="utf-8") as file:
+    with temp.open("w", encoding="utf-8", newline="\n") as file:
         json.dump(payload, file, ensure_ascii=False, indent=2)
+        file.flush()
+        os.fsync(file.fileno())
     os.replace(temp, path)
 
 
@@ -126,7 +127,8 @@ def _save(output_path: Path, skipped_path: Path, movies: list[dict[str, Any]], s
             "total_fetched": len(movies),
             "movies": movies,
         })
-    _atomic_json(skipped_path, {"not_found_ids": sorted(skipped)})
+    if skipped:
+        _atomic_json(skipped_path, {"not_found_ids": sorted(skipped)})
 
 
 def _text(element: Any) -> str | None:
@@ -151,8 +153,11 @@ def _label_value(soup: BeautifulSoup, labels: tuple[str, ...]) -> str | None:
         label = _text(element)
         if not label or label.rstrip(":").casefold() not in wanted:
             continue
-        for candidate in (element.find_next_sibling(), element.parent.find_next_sibling() if element.parent else None,
-                          element.find_next(["span", "div", "a", "td", "dd"])):
+        for candidate in (
+            element.find_next_sibling(),
+            element.parent.find_next_sibling() if element.parent else None,
+            element.find_next(["span", "div", "a", "td", "dd"]),
+        ):
             value = _text(candidate)
             if value and value.casefold() not in wanted:
                 return value
@@ -169,13 +174,17 @@ def _release_link(soup: BeautifulSoup) -> str | None:
 
 
 def _parse_page(html: str, imdb_id: str) -> dict[str, Any] | None:
-    soup = BeautifulSoup(html, "lxml")
+    soup = BeautifulSoup(html, "html.parser")
     h1 = soup.find("h1")
     title = _text(h1)
     if not title or "captcha" in html[:10000].casefold() or "verify you are human" in html[:10000].casefold():
         return None
-    amounts: dict[str, int | None] = {"domestic_revenue": None, "international_revenue": None,
-                                     "worldwide_revenue": None, "opening_weekend": None}
+    amounts: dict[str, int | None] = {
+        "domestic_revenue": None,
+        "international_revenue": None,
+        "worldwide_revenue": None,
+        "opening_weekend": None,
+    }
     for row in soup.select("tr"):
         cells = [_text(cell) for cell in row.find_all(["td", "th"], recursive=False)]
         if len(cells) < 2:
@@ -201,13 +210,16 @@ def _parse_page(html: str, imdb_id: str) -> dict[str, Any] | None:
     release_date = _label_value(soup, ("Release Date", "Release"))
     rating = _label_value(soup, ("MPAA", "MPAA Rating"))
     return {
-        "imdb_id": imdb_id, "title": title, **amounts,
-        "distributor": distributor, "mpaa_rating": rating,
+        "imdb_id": imdb_id,
+        "title": title,
+        **amounts,
+        "distributor": distributor,
+        "mpaa_rating": rating,
         "release_date_bom": release_date,
     }
 
 
-def _fetch(session: requests.Session, url: str, imdb_id: str) -> tuple[int, str]:
+def _fetch(session: requests.Session, url: str) -> tuple[int, str]:
     time.sleep(random.uniform(1.2, 2.5))
     response = session.get(url, timeout=REQUEST_TIMEOUT)
     return response.status_code, response.text
@@ -216,31 +228,48 @@ def _fetch(session: requests.Session, url: str, imdb_id: str) -> tuple[int, str]
 def _scrape_movie(session: requests.Session, imdb_id: str) -> tuple[str, dict[str, Any] | None]:
     url = f"{BASE_URL}/title/{imdb_id}/"
     try:
-        status, html = _fetch(session, url, imdb_id)
+        status, html = _fetch(session, url)
     except requests.RequestException:
-        LOGGER.exception("BOM request failed; ID remains eligible for a later run", extra={"event": "bom_request_failed", "source": "bom"})
+        LOGGER.exception(
+            "BOM request failed; ID remains eligible for a later run",
+            extra={"event": "bom_request_failed", "source": "bom"},
+        )
         return "retry", None
     if status == 404:
         return "missing", None
     if status in CHALLENGE_STATUSES or not html.strip():
-        LOGGER.warning("BOM returned a challenge or empty response; backing off without skipping ID", extra={"event": "bom_challenge", "source": "bom"})
+        LOGGER.warning(
+            "BOM returned a challenge or empty response; backing off without skipping ID",
+            extra={"event": "bom_challenge", "source": "bom"},
+        )
         time.sleep(10)
         return "retry", None
     if status >= 400:
-        LOGGER.warning("BOM returned HTTP %s; ID remains eligible", status, extra={"event": "bom_http_error", "source": "bom"})
+        LOGGER.warning(
+            "BOM returned HTTP %s; ID remains eligible",
+            status,
+            extra={"event": "bom_http_error", "source": "bom"},
+        )
         return "retry", None
+    soup = BeautifulSoup(html, "html.parser")
     record = _parse_page(html, imdb_id)
     if record is None:
-        LOGGER.warning("BOM page has no valid title heading; backing off without skipping ID", extra={"event": "bom_invalid_page", "source": "bom"})
+        LOGGER.warning(
+            "BOM page has no valid title heading; backing off without skipping ID",
+            extra={"event": "bom_invalid_page", "source": "bom"},
+        )
         time.sleep(10)
         return "retry", None
     if record["opening_weekend"] is None or record["distributor"] is None:
-        detail_url = _release_link(BeautifulSoup(html, "lxml"))
+        detail_url = _release_link(soup)
         if detail_url:
             try:
-                detail_status, detail_html = _fetch(session, detail_url, imdb_id)
+                detail_status, detail_html = _fetch(session, detail_url)
                 if detail_status in CHALLENGE_STATUSES or not detail_html.strip():
-                    LOGGER.warning("BOM release detail returned a challenge; backing off", extra={"event": "bom_release_challenge", "source": "bom"})
+                    LOGGER.warning(
+                        "BOM release detail returned a challenge; backing off",
+                        extra={"event": "bom_release_challenge", "source": "bom"},
+                    )
                     time.sleep(10)
                     return "retry", None
                 if detail_status == 200:
@@ -248,15 +277,37 @@ def _scrape_movie(session: requests.Session, imdb_id: str) -> tuple[str, dict[st
                     if detail:
                         for key in ("opening_weekend", "distributor", "release_date_bom", "mpaa_rating"):
                             record[key] = record[key] or detail[key]
+                elif detail_status != 404:
+                    LOGGER.warning(
+                        "BOM release detail returned HTTP %s; ID remains eligible",
+                        detail_status,
+                        extra={"event": "bom_release_http_error", "source": "bom"},
+                    )
+                    return "retry", None
             except requests.RequestException:
-                LOGGER.exception("BOM release detail request failed", extra={"event": "bom_release_request_failed", "source": "bom"})
+                LOGGER.exception(
+                    "BOM release detail request failed; ID remains eligible",
+                    extra={"event": "bom_release_request_failed", "source": "bom"},
+                )
+                return "retry", None
     return "ok", record
+
+
+def _optional_upload_to_adls(path: Path, run_date: str) -> None:
+    """Upload to ADLS only when azure_storage is available and configured."""
+    if not path.is_file():
+        return
+    try:
+        from src.utils.azure_storage import upload_file_to_adls
+    except ImportError:
+        LOGGER.debug("azure_storage unavailable; skipping ADLS upload for %s", path)
+        return
+    upload_partitioned(upload_file_to_adls, path, run_date, "bom")
 
 
 def _upload_to_azure(paths: tuple[Path, ...], run_date: str) -> None:
     for path in paths:
-        if path.is_file():
-            upload_partitioned(upload_file_to_adls, path, run_date, "bom")
+        _optional_upload_to_adls(path, run_date)
 
 
 def extract_bom(
@@ -336,11 +387,9 @@ def extract_bom(
         else:
             failed += 1
         if since_flush >= CHECKPOINT_INTERVAL:
-
             flush()
             since_flush = 0
 
-    # Persist the remainder once, including confirmed 404 IDs and any resumed deduped rows.
     if pending_ids:
         flush()
     elif movie_by_id and output_path.exists() and len(raw_output_rows) != len(movie_by_id):
@@ -349,15 +398,24 @@ def extract_bom(
 
     finished = datetime.now(timezone.utc)
     metrics = {
-        "started_at_utc": started.isoformat(), "completed_at_utc": finished.isoformat(),
+        "started_at_utc": started.isoformat(),
+        "completed_at_utc": finished.isoformat(),
         "duration_seconds": round((finished - started).total_seconds(), 3),
-        "candidates": len(set(imdb_ids)), "already_completed": already_completed,
-        "fetched": fetched, "not_found": not_found_count, "failed_or_deferred": failed,
+        "candidates": len(set(imdb_ids)),
+        "already_completed": already_completed,
+        "fetched": fetched,
+        "not_found": not_found_count,
+        "failed_or_deferred": failed,
     }
     metrics_path = write_run_metrics(run_date, "bom", metrics)
-    upload_partitioned(upload_file_to_adls, metrics_path, run_date, "bom")
+    _optional_upload_to_adls(metrics_path, run_date)
     LOGGER.info("BOM extraction completed: %s", metrics, extra={"event": "bom_extraction_completed", "source": "bom"})
-    return {"file_name": output_path.name if output_path.exists() else None, "total_fetched": len(movie_by_id), "movies": list(movie_by_id.values()), "metrics": metrics}
+    return {
+        "file_name": output_path.name if output_path.exists() else None,
+        "total_fetched": len(movie_by_id),
+        "movies": list(movie_by_id.values()),
+        "metrics": metrics,
+    }
 
 
 if __name__ == "__main__":
