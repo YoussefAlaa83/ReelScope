@@ -20,6 +20,15 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = PROJECT_ROOT / ".env"
 load_dotenv(ENV_FILE, override=False)
 
+REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "15"))
+
+OMDB_API_KEYS = [
+    key.strip()
+    for key in (os.getenv("OMDB_API_KEYS") or os.getenv("OMDB_API_KEY", "")).split(",")
+    if key.strip()
+]
+
+
 DATA_DIR = PROJECT_ROOT / "data"
 RAW_DATA_DIR = DATA_DIR / "raw"
 CHECKPOINT_DIR = DATA_DIR / "checkpoints"
@@ -48,6 +57,8 @@ def get_tmdb_api_key() -> str:
     return value
 
 
+
+
 def get_tmdb_max_movies(default: int = 2000) -> int:
     """Return the configured maximum number of TMDb candidate movies."""
     raw = os.getenv("TMDB_MAX_MOVIES", str(default)).strip()
@@ -60,7 +71,6 @@ def get_tmdb_max_movies(default: int = 2000) -> int:
     return limit
 
 
-def get_request_timeout(default: int = 15) -> int:
     """Return the HTTP request timeout in seconds."""
     raw = os.getenv("REQUEST_TIMEOUT", str(default)).strip()
     try:

@@ -711,7 +711,21 @@ def write_silver(tables, upload=True, run_date=None):
 
     for name, df in tables.items():
         target_schema = _arrow_schema(name)
-        batches = list(df._collect_as_arrow())
+        raw_batches = list(df._collect_as_arrow())
+        batches = [
+            pa.RecordBatch.from_arrays(
+                batch.columns,
+                schema=pa.schema([
+                    pa.field(
+                        field.name,
+                        target_schema.field(field.name).type,
+                        nullable=target_schema.field(field.name).nullable,
+                    )
+                    for field in batch.schema
+                ]),
+            )
+            for batch in raw_batches
+        ]
         arrow_table = (
             pa.Table.from_batches(batches, schema=target_schema)
             if batches
