@@ -40,9 +40,9 @@ ReelScope brings these separate perspectives together. It extracts movie data fr
 
 The pipeline follows a **Medallion Architecture**:
 
-- **Bronze:** source data is stored as date-partitioned JSON files, with extraction checkpoints maintained separately.
+- **Bronze:** Source data is stored as date-partitioned JSON files, with extraction checkpoints maintained separately.
 - **Silver:** Apache Spark cleans, standardizes, joins, and validates the source data before exporting nine Parquet datasets.
-- **Gold:** the Silver datasets are loaded into a SQL Server data warehouse organized around a Star Schema.
+- **Gold:** The Silver datasets are loaded into a SQL Server data warehouse organized around a Star Schema.
 
 Apache Airflow coordinates the workflow, while Docker Compose provides the runtime environment for Airflow, PostgreSQL, and the Spark cluster.
 
@@ -92,6 +92,8 @@ ReelScope uses the **IMDb ID as the common movie identifier** when combining sou
 
 Source coverage is not always complete. A movie may have a TMDb record without a corresponding OMDb rating or Box Office Mojo result. The transformation therefore preserves the TMDb-driven movie set and enriches it with available matching information instead of requiring every source to contain every movie.
 
+Records without a usable common IMDb identifier cannot be reliably matched across all three sources and must be handled according to the transformation and warehouse key requirements.
+
 ## 4. Architecture
 
 The pipeline is divided into three data layers, with orchestration and infrastructure supporting the movement between them.
@@ -104,33 +106,35 @@ flowchart TD
         BOM["Box Office Mojo"]
     end
 
-    subgraph Bronze["Bronze Layer — Local JSON"]
-        RAW["data/raw/YYYY-MM-DD/"]
+    subgraph Bronze["Bronze Layer - Local JSON"]
+        RAW["Raw date-partitioned JSON"]
         CHECKPOINTS["Extraction checkpoints"]
     end
 
-    subgraph Silver["Silver Layer — Apache Spark"]
+    subgraph Silver["Silver Layer - Apache Spark"]
         TRANSFORM["Clean, standardize and combine"]
         PARQUET["Nine Parquet datasets"]
         QUALITY["Silver quality report"]
     end
 
-    subgraph Gold["Gold Layer — SQL Server"]
-        STAGING["stg.* staging tables"]
+    subgraph Gold["Gold Layer - SQL Server"]
+        STAGING["Staging tables"]
         LOAD["Validated incremental MERGE"]
-        WAREHOUSE["dbo.* dimensional warehouse"]
+        WAREHOUSE["Dimensional warehouse"]
         VIEWS["Analytical views"]
         AUDIT["ETL load audit"]
     end
 
-    AIRFLOW["Apache Airflow — Docker"]
+    AIRFLOW["Apache Airflow - Docker"]
 
     TMDB --> RAW
     OMDB --> RAW
     BOM --> RAW
-    CHECKPOINTS -. resume progress .-> TMDB
-    CHECKPOINTS -. resume progress .-> OMDB
-    CHECKPOINTS -. resume progress .-> BOM
+
+    CHECKPOINTS -.-> TMDB
+    CHECKPOINTS -.-> OMDB
+    CHECKPOINTS -.-> BOM
+
     RAW --> TRANSFORM
     TRANSFORM --> PARQUET
     TRANSFORM --> QUALITY
@@ -139,6 +143,7 @@ flowchart TD
     LOAD --> WAREHOUSE
     LOAD --> AUDIT
     WAREHOUSE --> VIEWS
+
     AIRFLOW -. orchestrates .-> RAW
     AIRFLOW -. orchestrates .-> TRANSFORM
     AIRFLOW -. orchestrates .-> LOAD
@@ -160,23 +165,23 @@ The active Airflow DAG is named `reelscope_end_to_end_etl`. It contains seven ta
 
 ```text
 preflight_extract
-       |
-       v
+      |
+      v
 extract_tmdb
-       |
-       v
+      |
+      v
 extract_omdb
-       |
-       v
+      |
+      v
 extract_bom
-       |
-       v
+      |
+      v
 transform_silver
-       |
-       v
+      |
+      v
 load_sqlserver_gold
-       |
-       v
+      |
+      v
 data_quality_audit
 ```
 
@@ -202,8 +207,8 @@ The extraction modules are located in `src/extract/`.
 
 `tmdb_extractor.py` performs two related operations:
 
-1. **Discovery:** searches TMDb using multiple discovery strategies to build a candidate movie ID set.
-2. **Detail enrichment:** retrieves detailed records for the discovered movies.
+1. **Discovery:** Searches TMDb using multiple discovery strategies to build a candidate movie ID set.
+2. **Detail enrichment:** Retrieves detailed records for the discovered movies.
 
 The extractor uses a shared request-rate limiter and concurrent detail requests. Transient HTTP and network failures are retried, while non-retryable API errors are surfaced rather than repeatedly requested. The request logic also handles the `Retry-After` response header when the service asks the client to wait.
 
@@ -330,38 +335,46 @@ The warehouse follows a Star Schema centered on `dbo.fact_movies`.
 erDiagram
     DIM_DATE ||--o{ FACT_MOVIES : release_date
     DIM_DISTRIBUTOR ||--o{ FACT_MOVIES : distributor
+
     FACT_MOVIES ||--o{ BRIDGE_MOVIE_GENRE : classified_as
     DIM_GENRE ||--o{ BRIDGE_MOVIE_GENRE : includes
+
     FACT_MOVIES ||--o{ BRIDGE_MOVIE_COMPANY : produced_by
     DIM_PRODUCTION_COMPANY ||--o{ BRIDGE_MOVIE_COMPANY : credited
+
     FACT_MOVIES ||--o{ BRIDGE_MOVIE_CAST_CREW : features
     DIM_PERSON ||--o{ BRIDGE_MOVIE_CAST_CREW : participates
 
     DIM_DATE {
         BIGINT date_key PK
         DATE full_date
-        BIGINT year
-        BIGINT quarter
-        BIGINT month
+        INT year
+        INT quarter
+        INT month
     }
+
     DIM_DISTRIBUTOR {
         BIGINT distributor_key PK
         NVARCHAR distributor_name
     }
+
     DIM_GENRE {
         BIGINT genre_id PK
         NVARCHAR genre_name
     }
+
     DIM_PRODUCTION_COMPANY {
         BIGINT company_id PK
         NVARCHAR company_name
         NVARCHAR origin_country
     }
+
     DIM_PERSON {
         BIGINT person_id PK
         NVARCHAR person_name
         NVARCHAR known_for_department
     }
+
     FACT_MOVIES {
         NVARCHAR imdb_id PK
         BIGINT tmdb_id
@@ -372,20 +385,25 @@ erDiagram
         BIGINT profit
         DECIMAL roi_percentage
     }
+
     BRIDGE_MOVIE_GENRE {
         NVARCHAR imdb_id PK, FK
         BIGINT genre_id PK, FK
     }
+
     BRIDGE_MOVIE_COMPANY {
         NVARCHAR imdb_id PK, FK
         BIGINT company_id PK, FK
     }
+
     BRIDGE_MOVIE_CAST_CREW {
         NVARCHAR imdb_id PK, FK
         BIGINT person_id PK, FK
         NVARCHAR role PK
     }
 ```
+
+The diagram illustrates the main dimensional relationships. The actual SQL Server column definitions, data types, constraints, and indexes are maintained in `sql/create_dwh_schema.sql`.
 
 ### 8.2 Warehouse tables
 
@@ -442,7 +460,7 @@ These views provide ready-to-query summaries while keeping the underlying dimens
 Airflow manages task dependencies, execution order, retries, and task-level timeouts. The DAG is configured with:
 
 - DAG ID: `reelscope_end_to_end_etl`
-- Schedule: every three days (`timedelta(days=3)`)
+- Schedule: Every three days (`timedelta(days=3)`)
 - `catchup=False`
 - `max_active_runs=1`
 - Two default retries with a three-minute retry delay

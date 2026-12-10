@@ -1,3 +1,4 @@
+
 # ReelScope — See Beyond the Screen
 
 ![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
@@ -56,22 +57,22 @@ flowchart TD
         BOM["Box Office Mojo"]
     end
 
-    subgraph Bronze["Bronze — Local Raw Data"]
+    subgraph Bronze["Bronze - Local Raw Data"]
         RAW["Date-partitioned JSON files"]
         STATE["Extraction checkpoints"]
         USAGE["OMDb daily usage"]
     end
 
-    subgraph Silver["Silver — Apache Spark"]
+    subgraph Silver["Silver - Apache Spark"]
         CLEAN["Clean, standardize and combine"]
         PARQUET["Nine Parquet datasets"]
         QUALITY["Silver quality report"]
     end
 
-    subgraph Gold["Gold — SQL Server: ReelScope_DW"]
-        STAGING["stg.* staging tables"]
+    subgraph Gold["Gold - SQL Server: ReelScope_DW"]
+        STAGING["Staging tables - NVARCHAR 4000"]
         MERGE["Validated incremental MERGE"]
-        DWH["dbo.* Star Schema"]
+        DWH["dbo Star Schema"]
         AUDIT["ETL load audit"]
         VIEWS["Analytical views"]
     end
@@ -81,18 +82,22 @@ flowchart TD
     TMDB --> RAW
     OMDB --> RAW
     BOM --> RAW
+
     STATE -. resume progress .-> TMDB
     STATE -. resume progress .-> OMDB
     STATE -. resume progress .-> BOM
     USAGE -. quota tracking .-> OMDB
+
     RAW --> CLEAN
     CLEAN --> PARQUET
     CLEAN --> QUALITY
+
     PARQUET --> STAGING
     STAGING --> MERGE
     MERGE --> DWH
     MERGE --> AUDIT
     DWH --> VIEWS
+
     AIRFLOW -. orchestrates .-> RAW
     AIRFLOW -. orchestrates .-> CLEAN
     AIRFLOW -. orchestrates .-> MERGE
@@ -235,19 +240,23 @@ erDiagram
         BIGINT quarter
         BIGINT month
     }
+
     DIM_DISTRIBUTOR {
         BIGINT distributor_key PK
         NVARCHAR distributor_name
     }
+
     DIM_GENRE {
         BIGINT genre_id PK
         NVARCHAR genre_name
     }
+
     DIM_PRODUCTION_COMPANY {
         BIGINT company_id PK
         NVARCHAR company_name
         NVARCHAR origin_country
     }
+
     DIM_PERSON {
         BIGINT person_id PK
         NVARCHAR person_name
@@ -255,6 +264,7 @@ erDiagram
         NVARCHAR known_for_department
         FLOAT popularity
     }
+
     FACT_MOVIES {
         NVARCHAR imdb_id PK
         BIGINT tmdb_id
@@ -265,17 +275,20 @@ erDiagram
         BIGINT profit
         DECIMAL roi_percentage
     }
+
     BRIDGE_MOVIE_GENRE {
-        NVARCHAR imdb_id PK, FK
-        BIGINT genre_id PK, FK
+        NVARCHAR imdb_id PK
+        BIGINT genre_id PK
     }
+
     BRIDGE_MOVIE_COMPANY {
-        NVARCHAR imdb_id PK, FK
-        BIGINT company_id PK, FK
+        NVARCHAR imdb_id PK
+        BIGINT company_id PK
     }
+
     BRIDGE_MOVIE_CAST_CREW {
-        NVARCHAR imdb_id PK, FK
-        BIGINT person_id PK, FK
+        NVARCHAR imdb_id PK
+        BIGINT person_id PK
         NVARCHAR role PK
     }
 ```
