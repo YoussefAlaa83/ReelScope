@@ -1,9 +1,7 @@
-"""Airflow orchestration for local Silver -> SQL Server Gold ETL."""
-
 from __future__ import annotations
 
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from airflow import DAG
 from airflow.operators.bash import BashOperator
@@ -11,14 +9,13 @@ from airflow.operators.python import PythonOperator
 
 
 def _validate_pipeline_environment() -> None:
-    """Validate source credentials and SQL Server settings before extraction."""
+    """Validate source credentials and SQL Server connectivity before extraction."""
     missing = []
-    for name in ("TMDB_API_KEY",):
-        if not os.environ.get(name, "").strip():
-            missing.append(name)
 
-    # The extractor accepts either legacy OMDB_API_KEY or the current,
-    # comma-separated OMDB_API_KEYS setting.
+    if not os.environ.get("TMDB_API_KEY", "").strip():
+        missing.append("TMDB_API_KEY")
+
+    # The extractor accepts either legacy OMDB_API_KEY or OMDB_API_KEYS.
     if not (
         os.environ.get("OMDB_API_KEY", "").strip()
         or os.environ.get("OMDB_API_KEYS", "").strip()
@@ -31,8 +28,8 @@ def _validate_pipeline_environment() -> None:
             + ", ".join(missing)
         )
 
-    # Import at task runtime, then validate driver/configuration and verify SQL
-    # connectivity with a short, read-only SELECT before extraction begins.
+    # Import at task runtime to validate the same SQL configuration used by
+    # the Gold loader, without starting or modifying any database objects.
     from src.load.load_to_sqlserver import (
         _connection_settings,
         _connection_string,
@@ -42,17 +39,33 @@ def _validate_pipeline_environment() -> None:
 
     settings = _connection_settings()
     connection_string = _connection_string(*settings)
+
+    connection = None
+    cursor = None
+
     try:
-        with pyodbc.connect(connection_string, timeout=5) as connection:
-            cursor = connection.cursor()
-            cursor.execute("SELECT 1")
-            if cursor.fetchone()[0] != 1:
-                raise RuntimeError("SQL Server preflight SELECT 1 returned an unexpected result")
+        connection = pyodbc.connect(connection_string, timeout=5)
+        cursor = connection.cursor()
+        cursor.execute("SELECT 1")
+
+        result = cursor.fetchone()
+        if result is None or result[0] != 1:
+            raise RuntimeError(
+                "SQL Server preflight SELECT 1 returned an unexpected result"
+            )
+
     except Exception as exc:
         raise RuntimeError(
             "SQL Server connectivity preflight failed: "
             + _redact_connection_error(exc)
         ) from None
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+
+        if connection is not None:
+            connection.close()
 
 
 def _verify_sqlserver_gold() -> dict[str, int]:
@@ -70,10 +83,8 @@ default_args = {
     "depends_on_past": False,
 }
 
-# DagRun.start_date is shared by scheduled/manual tasks; TZ configures local conversion.
-RUN_DATE_TEMPLATE = (
-    "{{ dag_run.start_date.astimezone().strftime('%Y-%m-%d') }}"
-)
+# Use the DAG's logical date, formatted as YYYY-MM-DD.
+RUN_DATE_TEMPLATE = "{{ ds }}"
 
 
 with DAG(
@@ -83,18 +94,20 @@ with DAG(
         "local Spark Silver Parquet -> SQL Server Gold -> data-quality/audit checks"
     ),
     default_args=default_args,
-    start_date=datetime(2026, 12, 1, 8, 0),
-    schedule="0 8 */3 * *",
+    start_date=datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc),
+    schedule=timedelta(days=3),
     catchup=False,
     max_active_runs=1,
     tags=["reelscope", "etl"],
 ) as dag:
+
     preflight = PythonOperator(
         task_id="preflight_extract",
         python_callable=_validate_pipeline_environment,
     )
 
     extract_env = {"PYTHONPATH": "/opt/airflow"}
+
     extract_tmdb = BashOperator(
         task_id="extract_tmdb",
         bash_command=(
@@ -106,6 +119,7 @@ with DAG(
         append_env=True,
         execution_timeout=timedelta(hours=2),
     )
+
     extract_omdb = BashOperator(
         task_id="extract_omdb",
         bash_command=(
@@ -117,6 +131,7 @@ with DAG(
         append_env=True,
         execution_timeout=timedelta(hours=2),
     )
+
     extract_bom = BashOperator(
         task_id="extract_bom",
         bash_command=(
@@ -139,6 +154,7 @@ with DAG(
             "/opt/spark/bin/spark-submit "
             "--master spark://spark-master:7077 "
             "/opt/spark/work-dir/src/transform/clean_and_transform.py "
+            "--local-only "
             f"--run-date {RUN_DATE_TEMPLATE}"
         ),
         cwd="/opt/airflow",
