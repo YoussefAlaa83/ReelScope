@@ -8,10 +8,10 @@ x-airflow-common: &airflow-common
   environment: &airflow-environment
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
     AIRFLOW__CORE__LOAD_EXAMPLES: "False"
-    AIRFLOW__CORE__DEFAULT_TIMEZONE: "Africa/Cairo"
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: "UTC"
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER:?Set AIRFLOW_DB_USER in .env}:${AIRFLOW_DB_PASSWORD:?Set AIRFLOW_DB_PASSWORD in .env}@postgres-airflow:5432/${AIRFLOW_DB_NAME:-airflow}
     PYTHONPATH: /opt/airflow
-    TZ: "Africa/Cairo"
+    TZ: "UTC"
     PYTHONUNBUFFERED: "1"
     SQLSERVER_HOST: ${SQLSERVER_DOCKER_HOST:-host.docker.internal}
     SQLSERVER_PORT: ${SQLSERVER_PORT:-14330}
@@ -21,8 +21,6 @@ x-airflow-common: &airflow-common
     SQLSERVER_USER: ${SQLSERVER_USER:-}
     SQLSERVER_PASSWORD: ${SQLSERVER_PASSWORD:-}
   user: "${AIRFLOW_UID:-50000}:0"
-  group_add:
-    - "${DOCKER_GID:-0}"
   extra_hosts:
     - "host.docker.internal:host-gateway"
   volumes:
@@ -30,7 +28,6 @@ x-airflow-common: &airflow-common
     - ./src:/opt/airflow/src
     - ./data:/opt/airflow/data
     - ./.env:/opt/airflow/.env
-    - /var/run/docker.sock:/var/run/docker.sock
     - ./sql:/opt/airflow/sql
   networks:
     - reelscope-spark
@@ -63,7 +60,17 @@ services:
     ports:
       - "8081:8081"
       - "7077:7077"
-    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master", "--host", "spark-master", "--port", "7077", "--webui-port", "8081"]
+    command:
+      [
+        "/opt/spark/bin/spark-class",
+        "org.apache.spark.deploy.master.Master",
+        "--host",
+        "spark-master",
+        "--port",
+        "7077",
+        "--webui-port",
+        "8081"
+      ]
     networks:
       - reelscope-spark
 
@@ -88,7 +95,12 @@ services:
       - ./:/opt/spark/work-dir
       - ./data:/opt/spark/work-dir/data
       - ivy_cache:/tmp/.ivy2
-    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
+    command:
+      [
+        "/opt/spark/bin/spark-class",
+        "org.apache.spark.deploy.worker.Worker",
+        "spark://spark-master:7077"
+      ]
     networks:
       - reelscope-spark
 
@@ -102,7 +114,11 @@ services:
     volumes:
       - postgres_airflow_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${AIRFLOW_DB_USER:?Set AIRFLOW_DB_USER in .env} -d ${AIRFLOW_DB_NAME:-airflow}"]
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${AIRFLOW_DB_USER:?Set AIRFLOW_DB_USER in .env} -d ${AIRFLOW_DB_NAME:-airflow}"
+        ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -154,6 +170,15 @@ services:
   airflow-scheduler:
     <<: *airflow-common
     container_name: reelscope-airflow-scheduler
+    group_add:
+      - "${DOCKER_GID:-0}"
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./src:/opt/airflow/src
+      - ./data:/opt/airflow/data
+      - ./.env:/opt/airflow/.env
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./sql:/opt/airflow/sql
     depends_on:
       postgres-airflow:
         condition: service_healthy
