@@ -270,6 +270,52 @@ def _label_value(
     return None
 
 
+def _distributor_value(soup: BeautifulSoup) -> str | None:
+    """Extract the domestic distributor from IMDb Box Office Mojo pages."""
+
+    # Current IMDb pages expose this field inside an <li> element.
+    for item in soup.select("li"):
+        label = item.find("span")
+
+        if not label:
+            continue
+
+        label_text = _text(label).rstrip(":").casefold()
+
+        if label_text not in {
+            "domestic distributor",
+            "distributor",
+        }:
+            continue
+
+        value = _text(item.find("a"))
+
+        if value and value.casefold() not in {
+            "n/a",
+            "na",
+            "tbd",
+            "unknown",
+        }:
+            return value
+
+    # Fallback for older or alternative page layouts.
+    value = _label_value(
+        soup,
+        ("Domestic Distributor", "Distributor"),
+    )
+
+    if value and value.casefold() not in {
+        "n/a",
+        "na",
+        "tbd",
+        "unknown",
+    }:
+        return value
+
+    return None
+
+
+
 def _release_link(soup: BeautifulSoup) -> str | None:
     """Find the primary release-group page linked from a title page."""
     for anchor in soup.select('a[href*="/release/rl"]'):
@@ -363,7 +409,7 @@ def _parse_page(
                 _label_value(soup, labels)
             )
 
-    distributor = _label_value(soup, ("Distributor",))
+    distributor = _distributor_value(soup)
     release_date = _label_value(
         soup,
         ("Release Date", "Release"),

@@ -144,17 +144,20 @@ with DAG(
         execution_timeout=timedelta(hours=5),
     )
 
+    
     transform_silver = BashOperator(
         task_id="transform_silver",
-        bash_command=(
+            bash_command=(
             "docker exec "
             "-e PYTHONPATH=/opt/spark/work-dir "
             "-e SPARK_MASTER_URL=spark://spark-master:7077 "
             "reelscope-spark-master "
             "/opt/spark/bin/spark-submit "
             "--master spark://spark-master:7077 "
+            "--deploy-mode client "
+            "--driver-memory 2g "
+            "--executor-memory 1g "
             "/opt/spark/work-dir/src/transform/clean_and_transform.py "
-            "--local-only "
             f"--run-date {RUN_DATE_TEMPLATE}"
         ),
         cwd="/opt/airflow",
