@@ -867,7 +867,16 @@ def clean_bom(bom):
         money("international_revenue").alias("bom_international"),
         money("worldwide_revenue").alias("bom_worldwide"),
         money("opening_weekend").alias("opening_weekend"),
-        na("distributor").alias("distributor"),
+        F.when(
+            F.col("distributor").isNull()
+        |   (F.trim(F.col("distributor")) == "")
+        |   F.upper(F.trim(F.col("distributor"))).isin(
+                "N/A", "NA", "TBD", "UNKNOWN", "-", "—"
+            ),
+            F.lit(None).cast("string"),
+        ).otherwise(
+            F.trim(F.col("distributor"))
+        ).alias("distributor"),
         na("mpaa_rating").alias("bom_mpaa"),
     )
 
@@ -909,7 +918,7 @@ def build_dim_distributor(df):
         df
         .select(
             F.coalesce(
-                F.trim(F.col("distributor")),
+                F.trim(F.col("distributor_name")),
                 F.lit("Unknown"),
             ).alias("distributor_name")
         )
@@ -976,9 +985,12 @@ def build_fact(movies, omdb, bom):
         .join(bom, "imdb_id", "left")
         .withColumn(
             "distributor_name",
-            F.coalesce(
-                F.trim(F.col("distributor")),
+            F.when(
+                F.col("distributor").isNull()
+                | (F.trim(F.col("distributor")) == ""),
                 F.lit("Unknown"),
+            ).otherwise(
+                F.trim(F.col("distributor"))
             ),
         )
         .withColumn(
@@ -1040,10 +1052,13 @@ def build_fact(movies, omdb, bom):
     fact = df.select(
         "imdb_id",
         F.col("id").alias("tmdb_id"),
-        F.date_format(
-            "release_date",
-            "yyyyMMdd",
-        ).cast("bigint").alias("release_date_key"),
+        F.coalesce(
+            F.date_format(
+                "release_date",
+                "yyyyMMdd",
+            ).cast("bigint"),
+            F.lit(-1),
+        ).alias("release_date_key"),
         "distributor_key",
         "title",
         "original_language",
