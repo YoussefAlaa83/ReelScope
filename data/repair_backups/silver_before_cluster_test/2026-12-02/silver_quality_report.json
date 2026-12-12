@@ -1,0 +1,25 @@
+{
+  "generated_at_utc": "2026-12-03T17:20:20.471128+00:00",
+  "source_rows": {
+    "tmdb": 4625,
+    "omdb": 4625,
+    "bom": 4625
+  },
+  "join_match_rates": {
+    "tmdb_to_omdb": 1.0,
+    "tmdb_to_bom": 1.0,
+    "omdb_to_bom": 1.0
+  },
+  "table_rows": {
+    "dim_date": 3554,
+    "dim_distributor": 366,
+    "dim_genre": 20,
+    "dim_production_company": 4961,
+    "dim_person": 10999,
+    "fact_movies": 4625,
+    "bridge_movie_genre": 12560,
+    "bridge_movie_company": 16018,
+    "bridge_movie_cast_crew": 28135
+  },
+  "integrity_assertions": "passed"
+}

@@ -346,8 +346,9 @@ def _read_latest_partition_records(spark, paths, id_column):
 # Spark session
 # ---------------------------------------------------------------------
 
+
 def get_spark(local_only=False):
-    """Create the Spark session without configuring remote storage."""
+    """Create Spark session using the configured execution master."""
 
     master = (
         "local[*]"
@@ -361,12 +362,16 @@ def get_spark(local_only=False):
     builder = (
         SparkSession.builder
         .appName("ReelScope_Silver_Transform")
-        .master(master)
-        .config("spark.driver.memory", "4g")
         .config("spark.sql.timestampType", "TIMESTAMP_NTZ")
     )
 
+    # Only set master when explicitly running in local mode.
+    # In cluster mode, spark-submit controls the master.
+    if local_only:
+        builder = builder.master("local[*]")
+
     return builder.getOrCreate()
+
 
 
 # ---------------------------------------------------------------------
