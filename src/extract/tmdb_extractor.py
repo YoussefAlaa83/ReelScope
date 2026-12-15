@@ -1,11 +1,3 @@
-
-"""Incremental TMDb discovery and concurrent detail enrichment.
-
-The extractor writes only to the local Bronze partition. Successful detail
-records are persisted before their IDs are added to the shared checkpoint, so
-an Airflow retry can safely resume without repeating completed requests.
-"""
-
 from __future__ import annotations
 
 import argparse

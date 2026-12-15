@@ -1,0 +1,453 @@
+/* =========================================================
+   ReelScope | Cinematic Intelligence Design System
+   CSS presentation only; Streamlit behavior and chart styling
+   remain controlled by the application.
+   ========================================================= */
+
+/* 1. Design tokens */
+:root {
+    color-scheme: dark;
+
+    --rs-bg-main: #080E1B;
+    --rs-bg-sidebar: #0B1425;
+    --rs-bg-card: #111D31;
+    --rs-bg-card-hover: #172740;
+    --rs-bg-input: #0D192B;
+    --rs-bg-elevated: #16243A;
+
+    --rs-cyan: #22D3EE;
+    --rs-violet: #9B8AFB;
+    --rs-success: #34D399;
+    --rs-gold: #FBBF24;
+    --rs-error: #FB7185;
+
+    --rs-text-primary: #F1F5F9;
+    --rs-text-secondary: #A7B5C9;
+    --rs-text-muted: #718198;
+
+    --rs-border: rgba(148, 163, 184, 0.13);
+    --rs-border-accent: rgba(34, 211, 238, 0.25);
+    --rs-radius-lg: 16px;
+    --rs-radius-md: 11px;
+    --rs-radius-sm: 8px;
+    --rs-shadow-soft: 0 8px 24px rgba(0, 0, 0, 0.16);
+    --rs-transition: 160ms ease;
+}
+
+/* 2. Application canvas and content rhythm */
+.stApp {
+    color: var(--rs-text-primary);
+    background: var(--rs-bg-main);
+    font-family: Inter, "Segoe UI", Roboto, Arial, sans-serif;
+}
+
+[data-testid="stAppViewContainer"] {
+    background: var(--rs-bg-main);
+}
+
+[data-testid="stHeader"] {
+    background: rgba(8, 14, 27, 0.88);
+}
+
+.main .block-container {
+    width: 100%;
+    max-width: 1500px;
+    padding: 1.7rem clamp(1.25rem, 3.4vw, 3.25rem) 3rem;
+}
+
+.main .block-container p,
+.main .block-container li {
+    color: var(--rs-text-secondary);
+    line-height: 1.62;
+}
+
+.main .block-container strong {
+    color: var(--rs-text-primary);
+}
+
+/* 3. Sidebar identity and radio navigation */
+section[data-testid="stSidebar"] {
+    background: var(--rs-bg-sidebar);
+    border-right: 1px solid var(--rs-border);
+}
+
+section[data-testid="stSidebar"] > div {
+    padding: 1.35rem 1rem 1.5rem;
+}
+
+.brand-title {
+    padding: 0.45rem 0 0.2rem;
+    color: var(--rs-text-primary);
+    font-size: 1.9rem;
+    font-weight: 780;
+    letter-spacing: -0.065em;
+    line-height: 1.15;
+}
+
+.brand-accent {
+    color: var(--rs-cyan);
+}
+
+.brand-subtitle {
+    margin: 0.35rem 0 1.55rem;
+    color: var(--rs-text-muted);
+    font-size: 0.64rem;
+    font-weight: 700;
+    letter-spacing: 0.19em;
+}
+
+section[data-testid="stSidebar"] h3 {
+    margin: 0.8rem 0 0.65rem;
+    color: var(--rs-text-muted);
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+}
+
+section[data-testid="stSidebar"] [role="radiogroup"] {
+    gap: 0.35rem;
+}
+
+section[data-testid="stSidebar"] [role="radiogroup"] label {
+    min-height: 2.7rem;
+    padding: 0.62rem 0.75rem;
+    border: 1px solid transparent;
+    border-radius: var(--rs-radius-sm);
+    background: transparent;
+    transition: background-color var(--rs-transition), border-color var(--rs-transition);
+}
+
+section[data-testid="stSidebar"] [role="radiogroup"] label:hover {
+    border-color: var(--rs-border);
+    background: rgba(22, 36, 58, 0.72);
+}
+
+section[data-testid="stSidebar"] [role="radiogroup"] label p {
+    margin: 0;
+    color: var(--rs-text-secondary);
+    font-size: 0.88rem;
+    font-weight: 560;
+}
+
+section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {
+    border-color: var(--rs-border-accent);
+    background: rgba(34, 211, 238, 0.09);
+}
+
+section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) p {
+    color: var(--rs-cyan);
+    font-weight: 680;
+}
+
+/* 4. Page title, descriptive copy, section hierarchy */
+.section-caption {
+    display: inline-block;
+    margin: 0 0 0.75rem;
+    padding: 0.32rem 0.6rem;
+    border: 1px solid rgba(34, 211, 238, 0.16);
+    border-radius: 999px;
+    background: rgba(34, 211, 238, 0.06);
+    color: var(--rs-cyan);
+    font-size: 0.65rem;
+    font-weight: 700;
+    letter-spacing: 0.15em;
+    text-transform: uppercase;
+}
+
+.main .block-container h1 {
+    margin: 0 0 0.35rem;
+    color: var(--rs-text-primary);
+    font-size: clamp(1.85rem, 3vw, 2.5rem);
+    font-weight: 730;
+    letter-spacing: -0.045em;
+    line-height: 1.18;
+}
+
+.main .block-container h2 {
+    margin: 1.4rem 0 0.5rem;
+    color: var(--rs-text-primary);
+    font-size: clamp(1.18rem, 1.7vw, 1.42rem);
+    font-weight: 680;
+    letter-spacing: -0.025em;
+    line-height: 1.3;
+}
+
+.main .block-container h3 {
+    margin: 0.95rem 0 0.4rem;
+    color: #D7E1EE;
+    font-size: 1rem;
+    font-weight: 640;
+    line-height: 1.4;
+}
+
+.main .block-container [data-testid="stCaptionContainer"] {
+    color: var(--rs-text-muted);
+    font-size: 0.82rem;
+    line-height: 1.55;
+}
+
+.main .block-container hr,
+section[data-testid="stSidebar"] hr {
+    height: 1px;
+    border: 0;
+    background: var(--rs-border);
+}
+
+.main .block-container hr {
+    margin: 1.2rem 0;
+}
+
+/* 5. KPI cards */
+[data-testid="stMetric"] {
+    min-width: 0;
+    min-height: 104px;
+    padding: 1rem 1.05rem;
+    border: 1px solid var(--rs-border);
+    border-radius: var(--rs-radius-md);
+    background: var(--rs-bg-card);
+    box-shadow: var(--rs-shadow-soft);
+    transition: border-color var(--rs-transition), background-color var(--rs-transition);
+}
+
+[data-testid="stMetric"]:hover {
+    border-color: var(--rs-border-accent);
+    background: var(--rs-bg-card-hover);
+}
+
+[data-testid="stMetricLabel"] {
+    color: var(--rs-text-secondary);
+    font-size: 0.79rem;
+    font-weight: 620;
+    line-height: 1.35;
+}
+
+[data-testid="stMetricValue"] {
+    color: var(--rs-text-primary);
+    font-size: clamp(1.25rem, 1.8vw, 1.85rem);
+    font-weight: 740;
+    letter-spacing: -0.04em;
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums lining-nums;
+    overflow-wrap: anywhere;
+}
+
+[data-testid="stMetricDelta"] {
+    font-size: 0.76rem;
+    line-height: 1.35;
+}
+
+/* 6. Plotly chart frame. Plot contents remain configured by Python. */
+[data-testid="stPlotlyChart"] {
+    overflow: hidden;
+    border: 1px solid var(--rs-border);
+    border-radius: var(--rs-radius-lg);
+    background: rgba(17, 29, 49, 0.62);
+    box-shadow: var(--rs-shadow-soft);
+}
+
+/* 7. Tables and dataframe outer surfaces */
+[data-testid="stDataFrame"] {
+    overflow: hidden;
+    border: 1px solid var(--rs-border);
+    border-radius: var(--rs-radius-md);
+    background: var(--rs-bg-card);
+}
+
+/* 8. Inputs, filters, labels, popovers and options */
+.main .block-container [data-testid="stWidgetLabel"] p,
+.main .block-container [data-testid="stTextInput"] label,
+.main .block-container [data-testid="stSelectbox"] label,
+.main .block-container [data-testid="stMultiSelect"] label,
+.main .block-container [data-testid="stSlider"] label,
+.main .block-container [data-testid="stNumberInput"] label,
+.main .block-container [data-testid="stRadio"] label,
+.main .block-container [data-testid="stCheckbox"] label {
+    color: var(--rs-text-secondary);
+    font-size: 0.84rem;
+    font-weight: 590;
+}
+
+[data-baseweb="input"],
+[data-baseweb="select"] > div {
+    border-color: var(--rs-border);
+    border-radius: var(--rs-radius-sm);
+    background: var(--rs-bg-input);
+}
+
+[data-baseweb="input"] input,
+[data-baseweb="select"] input {
+    color: var(--rs-text-primary);
+}
+
+[data-baseweb="input"] input::placeholder {
+    color: var(--rs-text-muted);
+    opacity: 1;
+}
+
+[data-baseweb="select"] [data-testid="stMarkdownContainer"],
+[data-baseweb="select"] span {
+    color: var(--rs-text-primary);
+}
+
+[data-baseweb="input"]:focus-within,
+[data-baseweb="select"]:focus-within {
+    border-color: var(--rs-cyan);
+    box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.24);
+}
+
+[data-baseweb="popover"] > div,
+[role="listbox"],
+[role="option"] {
+    background: var(--rs-bg-elevated);
+    color: var(--rs-text-primary);
+}
+
+[role="option"]:hover,
+[role="option"][aria-selected="true"] {
+    background: var(--rs-bg-card-hover);
+}
+
+[data-baseweb="tag"] {
+    border-color: var(--rs-border-accent);
+    background: rgba(34, 211, 238, 0.1);
+    color: var(--rs-text-primary);
+}
+
+[data-testid="stSlider"] [role="slider"] {
+    border-color: var(--rs-cyan);
+    background: var(--rs-cyan);
+}
+
+/* 9. Buttons and visible keyboard focus */
+.main .block-container [data-testid="stButton"] > button {
+    min-height: 2.45rem;
+    padding: 0.48rem 0.95rem;
+    border: 1px solid var(--rs-border-accent);
+    border-radius: var(--rs-radius-sm);
+    background: rgba(34, 211, 238, 0.09);
+    color: var(--rs-text-primary);
+    font-weight: 630;
+    transition: background-color var(--rs-transition), border-color var(--rs-transition);
+}
+
+.main .block-container [data-testid="stButton"] > button:hover {
+    border-color: var(--rs-cyan);
+    background: rgba(34, 211, 238, 0.16);
+    color: var(--rs-text-primary);
+}
+
+.main .block-container button:disabled {
+    border-color: var(--rs-border);
+    background: rgba(148, 163, 184, 0.06);
+    color: var(--rs-text-muted);
+}
+
+.stApp :focus-visible {
+    outline: 2px solid var(--rs-cyan);
+    outline-offset: 2px;
+}
+
+/* 10. Tabs and expanders */
+[data-testid="stTabs"] [role="tablist"] {
+    gap: 0.35rem;
+    border-bottom: 1px solid var(--rs-border);
+}
+
+[data-testid="stTabs"] [role="tab"] {
+    min-height: 2.6rem;
+    color: var(--rs-text-secondary);
+    font-weight: 590;
+}
+
+[data-testid="stTabs"] [role="tab"][aria-selected="true"] {
+    color: var(--rs-cyan);
+}
+
+[data-testid="stTabs"] [role="tab"]:hover {
+    color: var(--rs-text-primary);
+}
+
+[data-testid="stExpander"] {
+    overflow: hidden;
+    border: 1px solid var(--rs-border);
+    border-radius: var(--rs-radius-md);
+    background: rgba(17, 29, 49, 0.62);
+}
+
+[data-testid="stExpander"] summary {
+    color: var(--rs-text-primary);
+    font-weight: 620;
+}
+
+[data-testid="stExpander"] summary:hover {
+    background: rgba(22, 36, 58, 0.55);
+}
+
+/* 11. Alerts and supporting text */
+[data-testid="stAlert"] {
+    border: 1px solid var(--rs-border);
+    border-radius: var(--rs-radius-md);
+    background: var(--rs-bg-elevated);
+    color: var(--rs-text-primary);
+}
+
+[data-testid="stAlert"] p,
+[data-testid="stAlert"] li {
+    color: var(--rs-text-secondary);
+}
+
+/* Keep captions and technical notes legible without competing with results. */
+.main .block-container small {
+    color: var(--rs-text-muted);
+}
+
+/* 12. Responsive behavior */
+@media (max-width: 900px) {
+    .main .block-container {
+        padding: 1.35rem 1.35rem 2.5rem;
+    }
+
+    [data-testid="stMetric"] {
+        min-height: 96px;
+        padding: 0.85rem;
+    }
+}
+
+@media (max-width: 600px) {
+    .main .block-container {
+        padding: 1rem 0.85rem 2rem;
+    }
+
+    .brand-title {
+        font-size: 1.65rem;
+    }
+
+    .brand-subtitle {
+        font-size: 0.58rem;
+        letter-spacing: 0.14em;
+    }
+
+    .main .block-container h1 {
+        font-size: 1.75rem;
+    }
+
+    .main .block-container h2 {
+        font-size: 1.15rem;
+    }
+
+    [data-testid="stMetricValue"] {
+        font-size: clamp(1.1rem, 5vw, 1.5rem);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        scroll-behavior: auto !important;
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+    }
+}

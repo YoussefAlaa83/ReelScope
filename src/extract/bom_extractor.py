@@ -1,5 +1,4 @@
 
-"""Extract Box Office Mojo financial and release details for TMDb movies."""
 
 from __future__ import annotations
 

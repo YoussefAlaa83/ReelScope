@@ -1,5 +1,5 @@
 ﻿
-"""Atomic shared extraction state, date partitions, and run metrics."""
+
 
 from __future__ import annotations
 

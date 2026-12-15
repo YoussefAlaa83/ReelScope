@@ -1,14 +1,6 @@
-"""Compatibility re-exports for the canonical configuration module.
 
-The project implementation lives in :mod:`src.utils.config`; this module
-provides the shorter :mod:`src.config` import path.
-"""
 
 from src.utils.config import (
-    AZURE_CONTAINER_BRONZE,
-    AZURE_CONTAINER_GOLD,
-    AZURE_CONTAINER_SILVER,
-    AZURE_STORAGE_CONNECTION_STRING,
     CHECKPOINT_DIR,
     DATA_DIR,
     ENV_FILE,
@@ -30,10 +22,6 @@ from src.utils.config import (
 )
 
 __all__ = [
-    "AZURE_CONTAINER_BRONZE",
-    "AZURE_CONTAINER_GOLD",
-    "AZURE_CONTAINER_SILVER",
-    "AZURE_STORAGE_CONNECTION_STRING",
     "CHECKPOINT_DIR",
     "DATA_DIR",
     "ENV_FILE",

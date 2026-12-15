@@ -386,8 +386,7 @@ ReelScope/
 │   ├── transform/
 │   │   └── clean_and_transform.py
 │   ├── load/
-│   │   ├── load_to_sqlserver.py
-│   │   └── load_to_gold.py
+│   │   └── load_to_sqlserver.py
 │   └── utils/
 │       ├── config.py
 │       ├── extraction_state.py
@@ -401,7 +400,7 @@ ReelScope/
 └── PROJECT_DOCUMENTATION.md
 ```
 
-The active Airflow DAG uses `src/load/load_to_sqlserver.py` for the Gold load. `src/load/load_to_gold.py` is present in the repository but is not part of the active DAG workflow.
+The active Airflow DAG uses `src/load/load_to_sqlserver.py` to load the SQL Server Gold warehouse.
 
 ## Setup and Configuration
 

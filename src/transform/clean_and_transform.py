@@ -1,5 +1,4 @@
 ﻿
-"""Build ReelScope Silver tables from local Bronze JSON partitions."""
 
 from __future__ import annotations
 

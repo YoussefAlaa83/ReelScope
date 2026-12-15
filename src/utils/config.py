@@ -158,14 +158,6 @@ OMDB_API_KEYS = (
 )
 
 
-# Legacy compatibility exports.
-# The current ReelScope pipeline uses local storage and does not use Azure.
-AZURE_STORAGE_CONNECTION_STRING = ""
-AZURE_CONTAINER_BRONZE = ""
-AZURE_CONTAINER_SILVER = ""
-AZURE_CONTAINER_GOLD = ""
-
-
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
