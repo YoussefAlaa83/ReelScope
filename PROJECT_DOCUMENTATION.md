@@ -550,8 +550,7 @@ ReelScope/
 │   ├── transform/
 │   │   └── clean_and_transform.py
 │   ├── load/
-│   │   ├── load_to_sqlserver.py
-│   │   └── load_to_gold.py
+│   │   └── load_to_sqlserver.py
 │   └── utils/
 │       ├── config.py
 │       ├── extraction_state.py
@@ -706,7 +705,6 @@ Together, these outputs provide traceable raw inputs, reusable transformed datas
 - Source availability and completeness can vary. Missing enrichment from one provider does not necessarily mean that a movie is excluded from the Silver movie population.
 - Financial values and ratings reflect the values available from their respective sources and should be interpreted with their source coverage and reporting conventions in mind.
 - The active Airflow workflow loads the SQL Server Gold warehouse through `load_to_sqlserver.py`.
-- The project includes a separate `load_to_gold.py` module, but it is not called by the active DAG described in this document.
 - The SQL Server warehouse is outside the Docker Compose stack; its network and authentication settings must be configured separately.
 - The project is an analytical data platform. It organizes and prepares data for analysis; it does not claim that the observed relationships between ratings, awards, and revenue establish causal effects.
 

@@ -1,13 +1,5 @@
 
-"""Stage local Silver Parquet tables and incrementally merge them into SQL Server.
 
-Run with ``python src/load/load_to_sqlserver.py`` after preparing the local
-Silver Parquet files. The loader validates all Silver inputs before connecting
-to SQL Server, stages each table in dependency order, performs keyed upserts,
-and writes per-table audit records.
-
-Importing this module does not connect to SQL Server.
-"""
 
 from __future__ import annotations
 

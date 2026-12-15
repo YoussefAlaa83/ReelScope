@@ -1,5 +1,4 @@
 
-"""Incremental, quota-aware OMDb enrichment for TMDb movie records."""
 
 from __future__ import annotations
 
